@@ -24,20 +24,38 @@ pub const DEFAULT_DRAMA3_REPO: &str = "mlx-community/fish-audio-drama-3-4bit";
 
 /// Automatically probe hardware and instantiate the optimal `DramaBackend`.
 pub fn load_auto_backend(model_dir_or_repo: Option<&str>) -> EngineResult<Arc<dyn DramaBackend>> {
+    load_auto_backend_with_cache_dir(model_dir_or_repo, None)
+}
+
+pub fn load_auto_backend_with_cache_dir(
+    model_dir_or_repo: Option<&str>,
+    prefix_cache_dir: Option<&Path>,
+) -> EngineResult<Arc<dyn DramaBackend>> {
     let report = HardwareProbe::detect();
     let repo = model_dir_or_repo.unwrap_or(DEFAULT_DRAMA3_REPO);
     let model_dir = HardwareProbe::resolve_cached_model_dir(repo)
         .ok_or_else(|| EngineError::ModelNotFound(repo.to_string()))?;
 
-    load_backend_for_kind(report.profile.backend, &model_dir)
+    load_backend_for_kind_with_cache_dir(report.profile.backend, &model_dir, prefix_cache_dir)
 }
 
 pub fn load_backend_for_kind(
     kind: BackendKind,
     model_dir: &Path,
 ) -> EngineResult<Arc<dyn DramaBackend>> {
+    load_backend_for_kind_with_cache_dir(kind, model_dir, None)
+}
+
+pub fn load_backend_for_kind_with_cache_dir(
+    kind: BackendKind,
+    model_dir: &Path,
+    prefix_cache_dir: Option<&Path>,
+) -> EngineResult<Arc<dyn DramaBackend>> {
     match kind {
-        BackendKind::MlxNative => Ok(Arc::new(MlxNativeBackend::load(model_dir)?)),
+        BackendKind::MlxNative => Ok(Arc::new(MlxNativeBackend::load_with_prefix_cache_dir(
+            model_dir,
+            prefix_cache_dir,
+        )?)),
         BackendKind::CudaNative => Ok(Arc::new(CudaNativeBackend::load(model_dir, false)?)),
         BackendKind::CudaHybrid => Ok(Arc::new(CudaNativeBackend::load(model_dir, true)?)),
         BackendKind::RemoteFallback => Err(EngineError::BackendUnavailable(

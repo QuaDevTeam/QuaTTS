@@ -31,12 +31,12 @@ use quatts_core::{
     FISH_AUDIO_ATTRIBUTION, FISH_AUDIO_LICENSE_ID,
 };
 use quatts_engine::{
-    load_auto_backend, DramaBackend, HardwareProbe, HardwareReport, SynthesisRequest,
-    VoiceReference, DEFAULT_DRAMA3_REPO, DRAMA3_SAMPLE_RATE,
+    load_auto_backend_with_cache_dir, DramaBackend, HardwareProbe, HardwareReport,
+    SynthesisRequest, VoiceReference, DEFAULT_DRAMA3_REPO, DRAMA3_SAMPLE_RATE,
 };
 use quatts_qc::{
-    average_centroid, extract_waveform_peaks, master_voice_pcm, plan_short_burst_guard,
-    resample_sinc_mono, QcEngine, QcReport, MASTER_SAMPLE_RATE,
+    average_centroid, extract_waveform_peaks, plan_short_burst_guard, resample_sinc_mono,
+    ParallelQcInput, QcEngine, QcReport, MASTER_SAMPLE_RATE,
 };
 use quatts_sculpt::{
     bake_qvoice_card, builtin_archetypes, generate_seed_candidates, mix_archetypes, preview_sculpt,
@@ -66,6 +66,9 @@ struct Args {
     /// Preload the Drama 3 model immediately on startup (otherwise lazy-loads on first synthesis).
     #[arg(long)]
     preload: bool,
+    /// Persistent directory for `.qvoice` KV/GDN prefix snapshots (speeds up daemon restarts).
+    #[arg(long, env = "QUATTS_PREFIX_CACHE_DIR")]
+    prefix_cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,6 +80,7 @@ struct DaemonEvent {
 struct AppState {
     token: Option<String>,
     model_id: String,
+    prefix_cache_dir: Option<PathBuf>,
     hardware: HardwareReport,
     backend: Mutex<Option<Arc<dyn DramaBackend>>>,
     qc: QcEngine,
@@ -93,7 +97,11 @@ impl AppState {
             kind: "model_loading".to_string(),
             payload: serde_json::json!({ "model": self.model_id }),
         });
-        let loaded = load_auto_backend(Some(&self.model_id)).map_err(|e| e.to_string())?;
+        let loaded = load_auto_backend_with_cache_dir(
+            Some(&self.model_id),
+            self.prefix_cache_dir.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
         *guard = Some(Arc::clone(&loaded));
         let (active_gb, peak_gb) = loaded.memory_stats_gb();
         let _ = self.events.send(DaemonEvent {
@@ -667,22 +675,32 @@ fn execute_reroll_sync(
         .map_err(|e| e.to_string())?
         .is_some();
 
-    let mut views = Vec::with_capacity(outs.len());
-    for out in outs {
-        let mastered = master_voice_pcm(&out.pcm_f32, out.sample_rate, acting_mode);
-        let qc = st.qc.evaluate_take(
-            &parsed.subtitle_clean,
+    // Parallelize 44.1->48 kHz sinc resampling, LUFS mastering, QC probes, CAM++ & .qaa encoding via rayon!
+    let qc_inputs: Vec<ParallelQcInput<'_>> = outs
+        .iter()
+        .map(|out| ParallelQcInput {
+            subtitle_clean: &parsed.subtitle_clean,
             acting_mode,
-            &mastered.pcm_48k,
-            mastered.sample_rate,
-            centroid.as_deref(),
-        );
+            pcm: &out.pcm_f32,
+            sample_rate: out.sample_rate,
+            centroid_campp: centroid.as_deref(),
+        })
+        .collect();
+    let processed = st.qc.master_score_and_encode_batch_parallel(&qc_inputs);
+
+    let mut views = Vec::with_capacity(outs.len());
+    for (out, proc_res) in outs.into_iter().zip(processed.into_iter()) {
+        let proc_out = proc_res?;
+        let mastered = proc_out.mastered;
+        let qc = proc_out.qc;
         let take_id = format!("tk_{}", Uuid::new_v4().simple());
         let audio_path = takes_dir
             .join(&req.chapter_id)
             .join(format!("{}_{}.qaa", req.line_id, take_id));
-        write_lossless_qaa_file(&audio_path, &mastered.pcm_48k, 1, mastered.sample_rate)
-            .map_err(|e| e.to_string())?;
+        if let Some(parent) = audio_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&audio_path, &proc_out.qaa_bytes).map_err(|e| e.to_string())?;
 
         let record = TakeRecord {
             take_id: take_id.clone(),
@@ -860,6 +878,180 @@ struct AutoHealLineSpec {
     qvml_raw: String,
     acting_mode: Option<String>,
     content_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BatchSynthChapterRequest {
+    project_root: String,
+    chapter_id: String,
+    lines: Vec<AutoHealLineSpec>,
+    seed: Option<u64>,
+    auto_pin: Option<bool>,
+}
+
+/// High-throughput chapter synthesis using cross-line heterogeneous batching
+/// (packs up to `max_best_of_n_batch` lines sharing the same `(character, acting_mode)`
+/// into a single Metal GPU pass + rayon parallel QC/mastering/.qaa encoding).
+async fn batch_synth_chapter(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BatchSynthChapterRequest>,
+) -> Response {
+    if let Err(code) = st.check_auth(&headers) {
+        return code.into_response();
+    }
+    let st_clone = Arc::clone(&st);
+    let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let root = PathBuf::from(&req.project_root);
+        let takes_dir = project_takes_dir(&root);
+        assert_not_track2_path(&takes_dir).map_err(|e| e.to_string())?;
+        let backend = st_clone.ensure_backend()?;
+        let mut store = TakeStore::open(&project_db_path(&root)).map_err(|e| e.to_string())?;
+        let batch_cap = st_clone.hardware.profile.max_best_of_n_batch.clamp(1, 4);
+        let auto_pin = req.auto_pin.unwrap_or(true);
+        let base_seed = req.seed.unwrap_or(42);
+
+        // Group lines by (character_key, acting_mode, temp_bucket) so each batch shares prefix + sampling params
+        let mut groups: BTreeMap<(String, String, i32), Vec<(AutoHealLineSpec, String, String, f32, usize)>> =
+            BTreeMap::new();
+        for spec in req.lines {
+            let acting_mode = spec.acting_mode.as_deref().unwrap_or("normal").to_string();
+            let parsed = parse_qvml(&spec.qvml_raw, None);
+            let drama_text = compile_to_drama3_text(&parsed, Some(&acting_mode));
+            let guard = plan_short_burst_guard(&parsed.subtitle_clean, 0.90);
+            let char_key = spec
+                .character_id
+                .clone()
+                .unwrap_or_else(|| spec.speaker.clone());
+            let temp_bucket = (guard.recommended_temperature * 100.0).round() as i32;
+            groups
+                .entry((char_key, acting_mode, temp_bucket))
+                .or_default()
+                .push((
+                    spec,
+                    parsed.subtitle_clean,
+                    drama_text,
+                    guard.recommended_temperature,
+                    guard.max_frames,
+                ));
+        }
+
+        let mut synthesized = 0usize;
+        let mut total_audio_sec = 0.0f64;
+        let mut total_wall_sec = 0.0f64;
+        let mut idx_counter = 0u64;
+
+        for ((char_key, acting_mode, _), items) in groups {
+            let (references, centroid) = load_voice_refs_and_centroid(&root, &char_key, &acting_mode);
+            for chunk in items.chunks(batch_cap) {
+                let synth_reqs: Vec<SynthesisRequest> = chunk
+                    .iter()
+                    .map(|(_, _, drama_text, temp, max_fr)| {
+                        let s = base_seed.wrapping_add(idx_counter.wrapping_mul(7919));
+                        idx_counter += 1;
+                        SynthesisRequest {
+                            text: drama_text.clone(),
+                            references: references.clone(),
+                            seed: s,
+                            temperature: *temp,
+                            top_p: 0.90,
+                            top_k: None,
+                            max_frames: *max_fr,
+                        }
+                    })
+                    .collect();
+
+                let outs = backend
+                    .synthesize_multi_line(&synth_reqs)
+                    .map_err(|e| e.to_string())?;
+                if let Some(first) = outs.first() {
+                    total_wall_sec += first.elapsed_sec;
+                }
+
+                let qc_inputs: Vec<ParallelQcInput<'_>> = outs
+                    .iter()
+                    .zip(chunk.iter())
+                    .map(|(out, (_, sub, _, _, _))| ParallelQcInput {
+                        subtitle_clean: sub.as_str(),
+                        acting_mode: acting_mode.as_str(),
+                        pcm: &out.pcm_f32,
+                        sample_rate: out.sample_rate,
+                        centroid_campp: centroid.as_deref(),
+                    })
+                    .collect();
+                let processed = st_clone.qc.master_score_and_encode_batch_parallel(&qc_inputs);
+
+                for ((out, (spec, _, _, temp, _)), proc_res) in
+                    outs.into_iter().zip(chunk.iter()).zip(processed.into_iter())
+                {
+                    let proc_out = proc_res?;
+                    let take_id = format!("tk_{}", Uuid::new_v4().simple());
+                    let audio_path = takes_dir
+                        .join(&req.chapter_id)
+                        .join(format!("{}_{}.qaa", spec.line_id, take_id));
+                    if let Some(parent) = audio_path.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(&audio_path, &proc_out.qaa_bytes).map_err(|e| e.to_string())?;
+
+                    let had_pinned = store
+                        .get_pinned_take(&spec.line_id)
+                        .map_err(|e| e.to_string())?
+                        .is_some();
+                    let record = TakeRecord {
+                        take_id: take_id.clone(),
+                        line_id: spec.line_id.clone(),
+                        chapter_id: req.chapter_id.clone(),
+                        speaker: spec.speaker.clone(),
+                        take_index: 0,
+                        content_hash: spec.content_hash.clone().unwrap_or_default(),
+                        seed: out.seed,
+                        temperature: *temp,
+                        acting_mode: acting_mode.clone(),
+                        audio_path: audio_path.to_string_lossy().to_string(),
+                        sample_rate: proc_out.mastered.sample_rate,
+                        duration_sec: proc_out.qc.acoustics.duration_sec,
+                        qc_score: proc_out.qc.score,
+                        campp_cosine: proc_out.qc.campp_cosine,
+                        asr_cer: proc_out.qc.asr_cer,
+                        lufs: Some(proc_out.qc.acoustics.lufs),
+                        true_peak_dbtp: Some(proc_out.qc.acoustics.true_peak_dbtp),
+                        qc_status: proc_out.qc.status.clone(),
+                        qc_flags: proc_out.qc.flags.clone(),
+                        pinned: false,
+                        created_at: String::new(),
+                    };
+                    let saved = store.record_take(record).map_err(|e| e.to_string())?;
+                    if auto_pin && !had_pinned {
+                        let _ = store.pin_take(&saved.take_id);
+                    }
+                    total_audio_sec += proc_out.qc.acoustics.duration_sec as f64;
+                    synthesized += 1;
+                }
+            }
+        }
+
+        let eff_rtf = if total_audio_sec > 1e-6 {
+            total_wall_sec / total_audio_sec
+        } else {
+            0.0
+        };
+        Ok(serde_json::json!({
+            "chapterId": req.chapter_id,
+            "synthesized": synthesized,
+            "totalAudioSec": total_audio_sec,
+            "totalWallSec": total_wall_sec,
+            "effectiveRtf": eff_rtf,
+            "attribution": FISH_AUDIO_ATTRIBUTION,
+        }))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 async fn auto_heal_chapter(
@@ -1131,10 +1323,14 @@ async fn main() -> anyhow::Result<()> {
         hw.status_badge, FISH_AUDIO_ATTRIBUTION
     );
 
+    let default_prefix_cache = args.prefix_cache_dir.or_else(|| {
+        dirs::cache_dir().map(|d| d.join("quatts").join("prefix_kv"))
+    });
     let (tx, _rx) = broadcast::channel(128);
     let state = Arc::new(AppState {
         token: args.token,
         model_id: args.model,
+        prefix_cache_dir: default_prefix_cache,
         hardware: hw,
         backend: Mutex::new(None),
         qc: QcEngine::new(None),
@@ -1161,6 +1357,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/takes/{line_id}", get(get_line_takes))
         .route("/v1/takes/{take_id}/pin", post(pin_take_handler))
         .route("/v1/audio", get(stream_audio_wav))
+        .route("/v1/chapter/batch-synth", post(batch_synth_chapter))
         .route("/v1/chapter/auto-heal", post(auto_heal_chapter))
         .route("/v1/chapter/pack-qaab", post(pack_chapter_qaab))
         .route("/v1/ws", get(ws_events))

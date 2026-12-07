@@ -111,6 +111,20 @@ pub trait DramaBackend: Send + Sync {
         seeds: &[u64],
     ) -> EngineResult<Vec<SynthesisOutput>>;
 
+    /// Synthesize multiple distinct dialogue lines sharing the same character `.qvoice`
+    /// reference anchors in a single batched pass (heterogeneous cross-line batching).
+    /// Backends that do not override this fall back cleanly to sequential `synthesize`.
+    fn synthesize_multi_line(
+        &self,
+        reqs: &[SynthesisRequest],
+    ) -> EngineResult<Vec<SynthesisOutput>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            out.push(self.synthesize(req)?);
+        }
+        Ok(out)
+    }
+
     /// Evict cached voice prefix snapshots and reclaim accelerator cache memory.
     fn clear_prefix_cache(&self);
 

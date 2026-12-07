@@ -22,6 +22,7 @@ pub use short_burst::{
 };
 pub use speaker::{average_centroid, cosine_similarity, SpeakerEmbedder};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -146,6 +147,47 @@ impl QcEngine {
             acoustics,
         }
     }
+
+    /// Input descriptor for parallel batch mastering, QC scoring, and `.qaa` encoding.
+    pub fn master_score_and_encode_batch_parallel<'a>(
+        &self,
+        items: &[ParallelQcInput<'a>],
+    ) -> Vec<Result<ParallelQcOutput, String>> {
+        items
+            .par_iter()
+            .map(|item| {
+                let (mastered, qaa_bytes) =
+                    master_and_encode_qaa(item.pcm, item.sample_rate, item.acting_mode)
+                        .map_err(|e| e.to_string())?;
+                let qc = self.evaluate_take(
+                    item.subtitle_clean,
+                    item.acting_mode,
+                    &mastered.pcm_48k,
+                    mastered.sample_rate,
+                    item.centroid_campp,
+                );
+                Ok(ParallelQcOutput {
+                    mastered,
+                    qaa_bytes,
+                    qc,
+                })
+            })
+            .collect()
+    }
+}
+
+pub struct ParallelQcInput<'a> {
+    pub subtitle_clean: &'a str,
+    pub acting_mode: &'a str,
+    pub pcm: &'a [f32],
+    pub sample_rate: u32,
+    pub centroid_campp: Option<&'a [f32]>,
+}
+
+pub struct ParallelQcOutput {
+    pub mastered: MasteredAudio,
+    pub qaa_bytes: Vec<u8>,
+    pub qc: QcReport,
 }
 
 #[cfg(test)]
@@ -229,5 +271,38 @@ mod tests {
             sim_same > sim_diff + 0.05,
             "same voice ({sim_same:.3}) must score higher than different voice ({sim_diff:.3})"
         );
+    }
+
+    #[test]
+    fn parallel_batch_master_qc_and_qaa_encoding() {
+        let qc = QcEngine::new(None);
+        let sr = 44_100u32;
+        let mk_clip = |f0: f32| -> Vec<f32> {
+            (0..sr as usize)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    0.12 * (2.0 * PI * f0 * t).sin() + 0.05 * (2.0 * PI * f0 * 2.0 * t).sin()
+                })
+                .collect()
+        };
+        let clips = vec![mk_clip(240.0), mk_clip(250.0), mk_clip(260.0), mk_clip(270.0)];
+        let inputs: Vec<ParallelQcInput<'_>> = clips
+            .iter()
+            .map(|c| ParallelQcInput {
+                subtitle_clean: "谢谢你一直记得那个约定。",
+                acting_mode: "normal",
+                pcm: c,
+                sample_rate: sr,
+                centroid_campp: None,
+            })
+            .collect();
+        let results = qc.master_score_and_encode_batch_parallel(&inputs);
+        assert_eq!(results.len(), 4);
+        for r in results {
+            let out = r.expect("parallel qc + qaa encode must succeed");
+            assert_eq!(out.mastered.sample_rate, 48_000);
+            assert!(!out.qaa_bytes.is_empty());
+            assert!(out.qc.score > 50.0);
+        }
     }
 }

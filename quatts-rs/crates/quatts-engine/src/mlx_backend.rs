@@ -63,6 +63,15 @@ mod ffi {
         pub tower_rope_base: c_float,
         pub tower_rotary_percent: c_float,
         pub max_prefix_cache_voices: i32,
+        pub prefix_cache_dir: *const c_char,
+    }
+
+    #[repr(C)]
+    pub struct QuattsLinePrompt {
+        pub frames_flat: *const i32,
+        pub num_rows: usize,
+        pub system_rows: usize,
+        pub seed: u64,
     }
 
     #[repr(C)]
@@ -113,6 +122,20 @@ mod ffi {
             prefix_key: *const c_char,
             seeds: *const u64,
             batch_size: usize,
+            max_frames: usize,
+            temperature: f32,
+            top_p: f32,
+            top_k: i32,
+            out_result: *mut QuattsBatchResult,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> c_int;
+
+        pub fn quatts_drama3_synthesize_multi_line(
+            handle: *mut QuattsDrama3Handle,
+            lines: *const QuattsLinePrompt,
+            num_lines: usize,
+            prefix_key: *const c_char,
             max_frames: usize,
             temperature: f32,
             top_p: f32,
@@ -216,11 +239,19 @@ fn parse_drama3_config(cfg_json: &Value, max_prefix_cache_voices: usize) -> Engi
         tower_rope_base: gf(ac, "rope_base", 1e7),
         tower_rotary_percent: gf(ac, "rotary_percent", 0.25),
         max_prefix_cache_voices: max_prefix_cache_voices as i32,
+        prefix_cache_dir: std::ptr::null(),
     })
 }
 
 impl MlxNativeBackend {
     pub fn load(model_dir: &Path) -> EngineResult<Self> {
+        Self::load_with_prefix_cache_dir(model_dir, None)
+    }
+
+    pub fn load_with_prefix_cache_dir(
+        model_dir: &Path,
+        prefix_cache_dir: Option<&Path>,
+    ) -> EngineResult<Self> {
         let cfg_path = model_dir.join("config.json");
         if !cfg_path.exists() {
             return Err(EngineError::ModelNotFound(model_dir.display().to_string()));
@@ -248,8 +279,15 @@ impl MlxNativeBackend {
 
         #[cfg(has_mlx_native)]
         {
-            let ffi_cfg =
+            let mut ffi_cfg =
                 parse_drama3_config(&cfg_json, report.profile.max_prefix_cache_voices)?;
+            let c_cache_dir = prefix_cache_dir
+                .map(|p| CString::new(p.to_string_lossy().as_bytes()))
+                .transpose()
+                .map_err(|e| EngineError::Inference(e.to_string()))?;
+            if let Some(ref c_dir_cache) = c_cache_dir {
+                ffi_cfg.prefix_cache_dir = c_dir_cache.as_ptr();
+            }
             let c_dir = CString::new(model_dir.to_string_lossy().as_bytes())
                 .map_err(|e| EngineError::Inference(e.to_string()))?;
             let mut err_buf = vec![0u8; 1024];
@@ -282,7 +320,7 @@ impl MlxNativeBackend {
 
         #[cfg(not(has_mlx_native))]
         {
-            let _ = (prompt_builder, report, model_dir);
+            let _ = (prompt_builder, report, model_dir, prefix_cache_dir);
             Err(EngineError::BackendUnavailable(
                 "MlxNativeBackend is only available on macOS Apple Silicon with libmlx.dylib"
                     .to_string(),
@@ -574,6 +612,169 @@ impl DramaBackend for MlxNativeBackend {
         {
             let _ = (req, seeds);
             Err(EngineError::BackendUnavailable("no native MLX".into()))
+        }
+    }
+
+    fn synthesize_multi_line(
+        &self,
+        reqs: &[SynthesisRequest],
+    ) -> EngineResult<Vec<SynthesisOutput>> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if reqs.len() == 1 {
+            return Ok(vec![self.synthesize(&reqs[0])?]);
+        }
+        #[cfg(has_mlx_native)]
+        {
+            // Verify all requests fit in a single chunk and share the same prefix_key + sampling config
+            let mut encoded_list = Vec::with_capacity(reqs.len());
+            let mut shared_pkey: Option<String> = None;
+            let base_temp = reqs[0].temperature;
+            let base_top_p = reqs[0].top_p;
+            let base_top_k = reqs[0].top_k;
+            let mut max_frames = reqs[0].max_frames;
+            let mut can_batch = true;
+
+            for r in reqs {
+                let chunks = split_drama3_chunks(&r.text, CHUNK_BYTES);
+                if chunks.len() != 1
+                    || (r.temperature - base_temp).abs() > 1e-4
+                    || (r.top_p - base_top_p).abs() > 1e-4
+                    || r.top_k != base_top_k
+                {
+                    can_batch = false;
+                    break;
+                }
+                let resolved_refs = self.resolve_references(r)?;
+                let ref_slices: Vec<(String, &[Vec<i32>])> = resolved_refs
+                    .iter()
+                    .map(|(t, c)| (t.clone(), c.as_slice()))
+                    .collect();
+                let enc = self.prompt_builder.build_frames(&ref_slices, &[], &chunks[0])?;
+                match &shared_pkey {
+                    None => shared_pkey = Some(enc.prefix_key.clone()),
+                    Some(k) if k != &enc.prefix_key => {
+                        can_batch = false;
+                        break;
+                    }
+                    _ => {}
+                }
+                max_frames = max_frames.max(r.max_frames);
+                encoded_list.push((enc, r.seed));
+            }
+
+            if !can_batch {
+                let mut out = Vec::with_capacity(reqs.len());
+                for r in reqs {
+                    out.push(self.synthesize(r)?);
+                }
+                return Ok(out);
+            }
+
+            let pkey = shared_pkey.unwrap_or_default();
+            let c_pkey = CString::new(pkey.as_bytes())
+                .map_err(|e| EngineError::Inference(e.to_string()))?;
+            let line_prompts: Vec<ffi::QuattsLinePrompt> = encoded_list
+                .iter()
+                .map(|(enc, seed)| ffi::QuattsLinePrompt {
+                    frames_flat: enc.frames_flat.as_ptr(),
+                    num_rows: enc.num_rows,
+                    system_rows: enc.system_rows,
+                    seed: *seed,
+                })
+                .collect();
+
+            let mut err_buf = vec![0u8; 1024];
+            let mut raw = ffi::QuattsBatchResult {
+                takes: std::ptr::null_mut(),
+                num_takes: 0,
+                prefix_cache_hit: 0,
+                elapsed_sec: 0.0,
+                peak_memory_gb: 0.0,
+            };
+
+            let rc = unsafe {
+                ffi::quatts_drama3_synthesize_multi_line(
+                    self.handle,
+                    line_prompts.as_ptr(),
+                    line_prompts.len(),
+                    c_pkey.as_ptr(),
+                    max_frames,
+                    base_temp,
+                    base_top_p,
+                    base_top_k.map(|v| v as i32).unwrap_or(0),
+                    &mut raw,
+                    err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                let msg = unsafe {
+                    CStr::from_ptr(err_buf.as_ptr() as *const std::os::raw::c_char)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                return Err(EngineError::Inference(format!(
+                    "MLX Drama 3 multi-line synthesize failed: {msg}"
+                )));
+            }
+
+            let mut outputs = Vec::with_capacity(raw.num_takes);
+            unsafe {
+                let slice = std::slice::from_raw_parts(raw.takes, raw.num_takes);
+                let total_batch_dur: f64 = slice
+                    .iter()
+                    .map(|t| t.num_samples as f64 / DRAMA3_SAMPLE_RATE as f64)
+                    .sum();
+                let effective_rtf = if total_batch_dur > 1e-6 {
+                    raw.elapsed_sec / total_batch_dur
+                } else {
+                    0.0
+                };
+                for t in slice {
+                    let pcm_f32 = if !t.pcm_f32.is_null() && t.num_samples > 0 {
+                        std::slice::from_raw_parts(t.pcm_f32, t.num_samples).to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let mut codes = vec![Vec::with_capacity(t.num_frames); DRAMA3_NUM_CODEBOOKS];
+                    if !t.codes_flat.is_null() && t.num_frames > 0 {
+                        let flat = std::slice::from_raw_parts(
+                            t.codes_flat,
+                            DRAMA3_NUM_CODEBOOKS * t.num_frames,
+                        );
+                        for cb in 0..DRAMA3_NUM_CODEBOOKS {
+                            codes[cb].extend_from_slice(
+                                &flat[cb * t.num_frames..(cb + 1) * t.num_frames],
+                            );
+                        }
+                    }
+                    let duration_sec = pcm_f32.len() as f64 / DRAMA3_SAMPLE_RATE as f64;
+                    outputs.push(SynthesisOutput {
+                        pcm_f32,
+                        sample_rate: DRAMA3_SAMPLE_RATE,
+                        num_frames: t.num_frames,
+                        codes,
+                        duration_sec,
+                        elapsed_sec: raw.elapsed_sec,
+                        rtf: effective_rtf,
+                        peak_memory_gb: raw.peak_memory_gb,
+                        prefix_cache_hit: raw.prefix_cache_hit != 0,
+                        seed: t.seed,
+                    });
+                }
+                ffi::quatts_drama3_free_batch(&mut raw);
+            }
+            Ok(outputs)
+        }
+        #[cfg(not(has_mlx_native))]
+        {
+            let mut out = Vec::with_capacity(reqs.len());
+            for r in reqs {
+                out.push(self.synthesize(r)?);
+            }
+            Ok(out)
         }
     }
 

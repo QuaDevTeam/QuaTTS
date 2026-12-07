@@ -9,6 +9,7 @@ quatts-core.workspace = true
 serde.workspace = true
 realfft.workspace = true
 rubato.workspace = true
+rayon.workspace = true
 ort.workspace = true
 
 [dev-dependencies]

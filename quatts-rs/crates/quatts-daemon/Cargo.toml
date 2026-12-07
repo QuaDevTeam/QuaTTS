@@ -18,6 +18,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 base64.workspace = true
+dirs.workspace = true
 hound.workspace = true
 clap.workspace = true
 anyhow.workspace = true

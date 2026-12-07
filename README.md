@@ -10,9 +10,9 @@
 
 - **Native Apple Silicon MLX Engine (`quatts-engine`)**
   - Direct C++20/Metal integration with `libmlx` (zero Python runtime in production).
-  - Load-time projection fusion (`in_proj_qkv+z`, `in_proj_b+a`, `q+k+v`, `switch_mlp gate+up`, `shared_expert gate+up`, `router+shared_gate`, and Tower `w1+w3`), inter-layer fused residual add + RMSNorm, custom Metal GatedDeltaNet recurrent kernel, and adaptive Metal wired-memory limits.
-  - **`.qvoice` KV-Prefix + GatedDeltaNet LRU Snapshot Cache**: prefill character 3-anchor system prompts once, then decode subsequent lines with instant cache hits.
-  - **Shared-Prefix Batch Best-of-N**: parallel 4-take generation (`~19 ms/step` / `4.7 ms/frame` AR on Apple M5 Max, `2.36s` wall clock for `16.07s` of 44.1 kHz speech).
+  - Load-time projection fusion (`in_proj_qkv+z`, `in_proj_b+a`, `q+k+v`, `switch_mlp gate+up`, `shared_expert gate+up`, `router+shared_gate`, and Tower `w1+w3`), inter-layer fused residual add + RMSNorm, native SIMD/chunked `mx::fast::gated_delta_update`, full-NLC Fish S1 DAC + fused DAC Transformer (`~85 ms` decode), and adaptive Metal wired-memory limits.
+  - **Multi-Level Prefix Caching**: RAM LRU + persistent NVMe `.safetensors` disk KV/GDN prefix snapshots (`--prefix-cache-dir` / `QUATTS_PREFIX_CACHE_DIR`) + Re-Roll line-level prefix cache (`0.0 ms` prefill on repeated line re-rolls).
+  - **Shared-Prefix Batch Best-of-N & Cross-Line Heterogeneous Batching**: parallel 4-take generation (`16.6 ms/step` / `4.15 ms/frame` AR on Apple M5 Max, `2.37s` wall clock for `16.90s` of 44.1 kHz speech, effective RTF `0.140`) and heterogeneous multi-line chapter batching (`synthesize_multi_line` / `/v1/chapter/batch-synth`, `17.35 ms/step`, `2.25s` for 4 distinct lines totaling `11.75s`).
   - **Automatic Hardware Dispatch (`HardwareProbe`)**: auto-detects Apple Silicon MLX vs NVIDIA CUDA (`--features cuda`) and selects optimal quantization, prefix cache capacity, and batch size.
 - **Reference-Free Voice Sculpting (`quatts-sculpt`)**
   - 16 synthetic visual novel archetypes (ZH/JA) + `<200ms` pure-Rust 8-dimensional vocal-tract DSP modulation (pitch, formant/size, brightness, breathiness, age, warmth, speed, intensity) -> Drama 3 neural wash -> **`.qvoice` v2** character voice cards (3 core neutral + 5 emotion anchors with speaker centroid).

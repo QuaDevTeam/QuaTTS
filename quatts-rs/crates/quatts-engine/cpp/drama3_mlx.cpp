@@ -336,6 +336,10 @@ struct KVCache {
     std::optional<mx::array> keys;
     std::optional<mx::array> values;
     int offset = 0;
+    // Heterogeneous cross-line batching metadata (unused / zero overhead when has_left_pad == false)
+    bool has_left_pad = false;
+    std::optional<mx::array> left_pads_arr;    // [B, 1, 1, 1] int32
+    std::optional<mx::array> rope_offsets_arr; // [B] int32
 
     std::pair<mx::array, mx::array> update_and_fetch(const mx::array& k, const mx::array& v) {
         int prev = offset;
@@ -363,12 +367,20 @@ struct KVCache {
             }
         }
         offset += T;
+        if (has_left_pad && rope_offsets_arr.has_value()) {
+            rope_offsets_arr = mx::add(*rope_offsets_arr, mx::array(T, mx::int32));
+        }
         keys = mx::slice_update(*keys, k, {0, 0, prev, 0}, {B, H, offset, Dk});
         values = mx::slice_update(*values, v, {0, 0, prev, 0}, {B, H, offset, Dv});
         return {
             mx::slice(*keys, {0, 0, 0, 0}, {B, H, offset, Dk}),
             mx::slice(*values, {0, 0, 0, 0}, {B, H, offset, Dv})
         };
+    }
+
+    mx::array build_left_pad_mask() const {
+        auto cols = mx::reshape(mx::arange(offset, mx::int32), {1, 1, 1, offset});
+        return mx::greater_equal(cols, *left_pads_arr); // [B, 1, 1, offset] bool
     }
 
     KVCache snapshot() const {
@@ -398,9 +410,53 @@ struct KVCache {
         return c;
     }
 
+    static KVCache merge_batch(const std::vector<const KVCache*>& items) {
+        int B = static_cast<int>(items.size());
+        if (B == 1) return items[0]->snapshot();
+        int max_off = 0;
+        bool any_pad = false;
+        for (const auto* it : items) max_off = std::max(max_off, it->offset);
+        std::vector<int32_t> pads(B, 0);
+        std::vector<int32_t> orig_offs(B, 0);
+        for (int b = 0; b < B; ++b) {
+            orig_offs[b] = items[b]->offset;
+            pads[b] = max_off - items[b]->offset;
+            if (pads[b] > 0) any_pad = true;
+        }
+        KVCache out;
+        out.offset = max_off;
+        if (max_off > 0 && items[0]->keys.has_value()) {
+            std::vector<mx::array> ks, vs;
+            ks.reserve(B);
+            vs.reserve(B);
+            for (int b = 0; b < B; ++b) {
+                auto ksh = items[b]->keys->shape();
+                auto vsh = items[b]->values->shape();
+                auto kt = mx::slice(*items[b]->keys, {0, 0, 0, 0}, {1, ksh[1], items[b]->offset, ksh[3]});
+                auto vt = mx::slice(*items[b]->values, {0, 0, 0, 0}, {1, vsh[1], items[b]->offset, vsh[3]});
+                if (pads[b] > 0) {
+                    kt = mx::pad(kt, {{0, 0}, {0, 0}, {pads[b], 0}, {0, 0}});
+                    vt = mx::pad(vt, {{0, 0}, {0, 0}, {pads[b], 0}, {0, 0}});
+                }
+                ks.push_back(std::move(kt));
+                vs.push_back(std::move(vt));
+            }
+            out.keys = mx::concatenate(ks, 0);
+            out.values = mx::concatenate(vs, 0);
+        }
+        if (any_pad) {
+            out.has_left_pad = true;
+            out.left_pads_arr = mx::array(pads.data(), {B, 1, 1, 1}, mx::int32);
+            out.rope_offsets_arr = mx::array(orig_offs.data(), {B}, mx::int32);
+        }
+        return out;
+    }
+
     void collect_eval(std::vector<mx::array>& out) const {
         if (keys.has_value()) out.push_back(*keys);
         if (values.has_value()) out.push_back(*values);
+        if (left_pads_arr.has_value()) out.push_back(*left_pads_arr);
+        if (rope_offsets_arr.has_value()) out.push_back(*rope_offsets_arr);
     }
 };
 
@@ -431,6 +487,32 @@ struct LayerCache {
             if (ssm_state.has_value()) c.ssm_state = mx::repeat(*ssm_state, batch_size, 0);
         } else {
             c.kv = kv.tile_batch(batch_size);
+        }
+        return c;
+    }
+
+    static LayerCache merge_batch(const std::vector<const LayerCache*>& items) {
+        if (items.size() == 1) return items[0]->snapshot();
+        LayerCache c;
+        c.is_linear = items[0]->is_linear;
+        if (c.is_linear) {
+            if (items[0]->conv_state.has_value()) {
+                std::vector<mx::array> cs;
+                cs.reserve(items.size());
+                for (const auto* it : items) cs.push_back(*it->conv_state);
+                c.conv_state = mx::concatenate(cs, 0);
+            }
+            if (items[0]->ssm_state.has_value()) {
+                std::vector<mx::array> ss;
+                ss.reserve(items.size());
+                for (const auto* it : items) ss.push_back(*it->ssm_state);
+                c.ssm_state = mx::concatenate(ss, 0);
+            }
+        } else {
+            std::vector<const KVCache*> kvs;
+            kvs.reserve(items.size());
+            for (const auto* it : items) kvs.push_back(&it->kv);
+            c.kv = KVCache::merge_batch(kvs);
         }
         return c;
     }
@@ -467,86 +549,130 @@ struct ModelCaches {
         return out;
     }
 
+    static ModelCaches merge_batch(const std::vector<const ModelCaches*>& items) {
+        if (items.size() == 1) return items[0]->snapshot();
+        ModelCaches out;
+        size_t nb = items[0]->backbone.size();
+        size_t nt = items[0]->tower.size();
+        out.backbone.reserve(nb);
+        for (size_t i = 0; i < nb; ++i) {
+            std::vector<const LayerCache*> ls;
+            ls.reserve(items.size());
+            for (const auto* m : items) ls.push_back(&m->backbone[i]);
+            out.backbone.push_back(LayerCache::merge_batch(ls));
+        }
+        out.tower.reserve(nt);
+        for (size_t i = 0; i < nt; ++i) {
+            std::vector<const KVCache*> ks;
+            ks.reserve(items.size());
+            for (const auto* m : items) ks.push_back(&m->tower[i]);
+            out.tower.push_back(KVCache::merge_batch(ks));
+        }
+        return out;
+    }
+
     void collect_eval(std::vector<mx::array>& out) const {
         for (const auto& b : backbone) b.collect_eval(out);
         for (const auto& t : tower) t.collect_eval(out);
     }
+
+    void save_to_safetensors(const fs::path& path, const std::string& prefix_key) const {
+        std::unordered_map<std::string, mx::array> tensors;
+        for (size_t i = 0; i < backbone.size(); ++i) {
+            const auto& b = backbone[i];
+            std::string p = "b." + std::to_string(i);
+            if (b.is_linear) {
+                if (b.conv_state.has_value()) tensors.emplace(p + ".conv", *b.conv_state);
+                if (b.ssm_state.has_value()) tensors.emplace(p + ".ssm", *b.ssm_state);
+            } else if (b.kv.keys.has_value() && b.kv.offset > 0) {
+                auto ks = b.kv.keys->shape();
+                auto vs = b.kv.values->shape();
+                tensors.emplace(p + ".k", mx::contiguous(mx::slice(*b.kv.keys, {0, 0, 0, 0}, {ks[0], ks[1], b.kv.offset, ks[3]})));
+                tensors.emplace(p + ".v", mx::contiguous(mx::slice(*b.kv.values, {0, 0, 0, 0}, {vs[0], vs[1], b.kv.offset, vs[3]})));
+            }
+        }
+        for (size_t i = 0; i < tower.size(); ++i) {
+            const auto& t = tower[i];
+            if (t.keys.has_value() && t.offset > 0) {
+                auto ks = t.keys->shape();
+                auto vs = t.values->shape();
+                std::string p = "t." + std::to_string(i);
+                tensors.emplace(p + ".k", mx::contiguous(mx::slice(*t.keys, {0, 0, 0, 0}, {ks[0], ks[1], t.offset, ks[3]})));
+                tensors.emplace(p + ".v", mx::contiguous(mx::slice(*t.values, {0, 0, 0, 0}, {vs[0], vs[1], t.offset, vs[3]})));
+            }
+        }
+        if (tensors.empty()) return;
+        std::unordered_map<std::string, std::string> meta = {
+            {"schema", "quatts_prefix_v1"},
+            {"key", prefix_key},
+            {"b_layers", std::to_string(backbone.size())},
+            {"t_layers", std::to_string(tower.size())},
+        };
+        std::error_code ec;
+        fs::create_directories(path.parent_path(), ec);
+        // Must end with `.safetensors` so mx::save_safetensors does not append another suffix
+        auto tmp = path.parent_path() / (path.stem().string() + ".tmp.safetensors");
+        mx::save_safetensors(tmp.string(), std::move(tensors), std::move(meta));
+        fs::rename(tmp, path, ec);
+    }
+
+    static std::optional<ModelCaches> load_from_safetensors(
+        const fs::path& path,
+        const std::string& expected_key,
+        const std::vector<bool>& backbone_is_linear,
+        size_t num_tower_layers) {
+        if (!fs::exists(path)) return std::nullopt;
+        try {
+            auto [tensors, meta] = mx::load_safetensors(path.string());
+            auto it_s = meta.find("schema");
+            auto it_k = meta.find("key");
+            if (it_s == meta.end() || it_s->second != "quatts_prefix_v1") return std::nullopt;
+            if (it_k == meta.end() || it_k->second != expected_key) return std::nullopt;
+
+            ModelCaches out;
+            out.backbone.resize(backbone_is_linear.size());
+            for (size_t i = 0; i < backbone_is_linear.size(); ++i) {
+                auto& b = out.backbone[i];
+                b.is_linear = backbone_is_linear[i];
+                std::string p = "b." + std::to_string(i);
+                if (b.is_linear) {
+                    auto ic = tensors.find(p + ".conv");
+                    auto is = tensors.find(p + ".ssm");
+                    if (ic == tensors.end() || is == tensors.end()) return std::nullopt;
+                    b.conv_state = std::move(ic->second);
+                    b.ssm_state = std::move(is->second);
+                } else {
+                    auto ik = tensors.find(p + ".k");
+                    auto iv = tensors.find(p + ".v");
+                    if (ik == tensors.end() || iv == tensors.end()) return std::nullopt;
+                    b.kv.offset = ik->second.shape(2);
+                    b.kv.keys = std::move(ik->second);
+                    b.kv.values = std::move(iv->second);
+                }
+            }
+            out.tower.resize(num_tower_layers);
+            for (size_t i = 0; i < num_tower_layers; ++i) {
+                std::string p = "t." + std::to_string(i);
+                auto ik = tensors.find(p + ".k");
+                auto iv = tensors.find(p + ".v");
+                if (ik != tensors.end() && iv != tensors.end()) {
+                    out.tower[i].offset = ik->second.shape(2);
+                    out.tower[i].keys = std::move(ik->second);
+                    out.tower[i].values = std::move(iv->second);
+                }
+            }
+            std::vector<mx::array> to_eval;
+            out.collect_eval(to_eval);
+            mx::eval(to_eval);
+            return out;
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
 };
 
-// ---- Custom Metal GatedDeltaNet Kernel (exact port of gated_delta.py) ------
-
-mx::fast::CustomKernelFunction make_gated_delta_kernel() {
-    static const std::string source = R"(
-        auto n = thread_position_in_grid.z;
-        auto b_idx = n / Hv;
-        auto hv_idx = n % Hv;
-        auto hk_idx = hv_idx / (Hv / Hk);
-        constexpr int n_per_t = Dk / 32;
-
-        // q, k: [B, T, Hk, Dk]
-        auto q_ = q + b_idx * T * Hk * Dk + hk_idx * Dk;
-        auto k_ = k + b_idx * T * Hk * Dk + hk_idx * Dk;
-
-        // v, y: [B, T, Hv, Dv]
-        auto v_ = v + b_idx * T * Hv * Dv + hv_idx * Dv;
-        y += b_idx * T * Hv * Dv + hv_idx * Dv;
-
-        auto dk_idx = thread_position_in_threadgroup.x;
-        auto dv_idx = thread_position_in_grid.y;
-
-        // state_in, state_out: [B, Hv, Dv, Dk]
-        auto i_state = state_in + (n * Dv + dv_idx) * Dk;
-        auto o_state = state_out + (n * Dv + dv_idx) * Dk;
-
-        float state[n_per_t];
-        for (int i = 0; i < n_per_t; ++i) {
-          auto s_idx = n_per_t * dk_idx + i;
-          state[i] = static_cast<float>(i_state[s_idx]);
-        }
-
-        // g: [B, T, Hv]
-        auto g_ = g + b_idx * T * Hv;
-        auto beta_ = beta + b_idx * T * Hv;
-
-        for (int t = 0; t < T; ++t) {
-          float kv_mem = 0.0f;
-          for (int i = 0; i < n_per_t; ++i) {
-            auto s_idx = n_per_t * dk_idx + i;
-            state[i] = state[i] * g_[hv_idx];
-            kv_mem += state[i] * k_[s_idx];
-          }
-          kv_mem = simd_sum(kv_mem);
-
-          auto delta = (v_[dv_idx] - kv_mem) * beta_[hv_idx];
-
-          float out = 0.0f;
-          for (int i = 0; i < n_per_t; ++i) {
-            auto s_idx = n_per_t * dk_idx + i;
-            state[i] = state[i] + k_[s_idx] * delta;
-            out += state[i] * q_[s_idx];
-          }
-          out = simd_sum(out);
-          if (thread_index_in_simdgroup == 0) {
-            y[dv_idx] = static_cast<InT>(out);
-          }
-          q_ += Hk * Dk;
-          k_ += Hk * Dk;
-          v_ += Hv * Dv;
-          y += Hv * Dv;
-          g_ += Hv;
-          beta_ += Hv;
-        }
-        for (int i = 0; i < n_per_t; ++i) {
-          auto s_idx = n_per_t * dk_idx + i;
-          o_state[s_idx] = static_cast<StT>(state[i]);
-        }
-    )";
-    return mx::fast::metal_kernel(
-        "quatts_gated_delta_step",
-        {"q", "k", "v", "g", "beta", "state_in", "T"},
-        {"y", "state_out"},
-        source);
-}
+// Native MLX SIMD/chunked GatedDeltaNet via `mx::fast::gated_delta_update`
+// replaces any hand-rolled Metal kernel with zero JIT overhead and native mask support.
 
 // ---- Backbone Modules ------------------------------------------------------
 
@@ -642,8 +768,7 @@ struct GatedDeltaNetLayer {
 
     mx::array forward(
         const mx::array& inputs,
-        LayerCache& cache,
-        const mx::fast::CustomKernelFunction& gdn_kernel) const {
+        LayerCache& cache) const {
         int B = inputs.shape(0);
         int S = inputs.shape(1);
         int key_dim = num_k_heads * head_k_dim;
@@ -678,28 +803,7 @@ struct GatedDeltaNetLayer {
         auto beta = mx::sigmoid(b);
         auto g = compute_g_fused(A_log, a, dt_bias);
 
-        mx::array state_in = cache.ssm_state.has_value()
-            ? *cache.ssm_state
-            : mx::zeros({B, num_v_heads, head_v_dim, head_k_dim}, mx::float32);
-
-        auto res = gdn_kernel(
-            {q, k, v, g, beta, state_in, mx::array(S, mx::int32)},
-            {{B, S, num_v_heads, head_v_dim}, state_in.shape()},
-            {q.dtype(), state_in.dtype()},
-            {32, head_v_dim, B * num_v_heads},
-            {32, 4, 1},
-            {
-                {"InT", q.dtype()},
-                {"StT", state_in.dtype()},
-                {"Dk", head_k_dim},
-                {"Dv", head_v_dim},
-                {"Hk", num_k_heads},
-                {"Hv", num_v_heads},
-            },
-            std::nullopt,
-            false,
-            {});
-
+        auto res = mx::fast::gated_delta_update(q, k, v, g, beta, cache.ssm_state);
         cache.ssm_state = res[1];
         auto out = rms_norm_gated(res[0], norm_weight, z, eps);
         return out_proj.forward(mx::reshape(out, {B, S, val_dim}));
@@ -736,13 +840,19 @@ struct FullAttentionLayer {
         k = mx::transpose(fp32_rms_norm(k, k_norm, eps), {0, 2, 1, 3});
         v = mx::transpose(v, {0, 2, 1, 3});
 
-        q = mx::fast::rope(q, rotary_dims, false, rope_theta, 1.0f, cache.offset);
-        k = mx::fast::rope(k, rotary_dims, false, rope_theta, 1.0f, cache.offset);
+        if (cache.has_left_pad && cache.rope_offsets_arr.has_value()) {
+            q = mx::fast::rope(q, rotary_dims, false, rope_theta, 1.0f, *cache.rope_offsets_arr);
+            k = mx::fast::rope(k, rotary_dims, false, rope_theta, 1.0f, *cache.rope_offsets_arr);
+        } else {
+            q = mx::fast::rope(q, rotary_dims, false, rope_theta, 1.0f, cache.offset);
+            k = mx::fast::rope(k, rotary_dims, false, rope_theta, 1.0f, cache.offset);
+        }
 
         auto [k_all, v_all] = cache.update_and_fetch(k, v);
         float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-        auto out = mx::fast::scaled_dot_product_attention(
-            q, k_all, v_all, scale, -1, L > 1 ? "causal" : "");
+        mx::array out = (cache.has_left_pad && L == 1)
+            ? mx::fast::scaled_dot_product_attention(q, k_all, v_all, scale, -1, "", cache.build_left_pad_mask())
+            : mx::fast::scaled_dot_product_attention(q, k_all, v_all, scale, -1, L > 1 ? "causal" : "");
         out = mx::reshape(mx::transpose(out, {0, 2, 1, 3}), {B, L, n_head * head_dim});
         return o_proj.forward(gated_out_fused(out, gate));
     }
@@ -759,11 +869,10 @@ struct BackboneLayer {
 
     mx::array forward(
         const mx::array& x,
-        LayerCache& cache,
-        const mx::fast::CustomKernelFunction& gdn_kernel) const {
+        LayerCache& cache) const {
         auto h_in = fp32_rms_norm(x, input_layernorm, eps);
         auto r = is_linear
-            ? linear_attn->forward(h_in, cache, gdn_kernel)
+            ? linear_attn->forward(h_in, cache)
             : self_attn->forward(h_in, cache.kv);
         auto [h, h_post] = add_rms_norm_fused(x, r, post_attention_layernorm, eps);
         auto m = mlp.forward(h_post);
@@ -855,13 +964,19 @@ struct TowerLayer {
 
         auto qt = mx::transpose(q, {0, 2, 1, 3});
         auto kt = mx::transpose(k, {0, 2, 1, 3});
-        qt = mx::astype(mx::fast::rope(mx::astype(qt, mx::float32), rotary_dims, true, rope_base, 1.0f, cache.offset), qt.dtype());
-        kt = mx::astype(mx::fast::rope(mx::astype(kt, mx::float32), rotary_dims, true, rope_base, 1.0f, cache.offset), kt.dtype());
+        if (cache.has_left_pad && cache.rope_offsets_arr.has_value()) {
+            qt = mx::astype(mx::fast::rope(mx::astype(qt, mx::float32), rotary_dims, true, rope_base, 1.0f, *cache.rope_offsets_arr), qt.dtype());
+            kt = mx::astype(mx::fast::rope(mx::astype(kt, mx::float32), rotary_dims, true, rope_base, 1.0f, *cache.rope_offsets_arr), kt.dtype());
+        } else {
+            qt = mx::astype(mx::fast::rope(mx::astype(qt, mx::float32), rotary_dims, true, rope_base, 1.0f, cache.offset), qt.dtype());
+            kt = mx::astype(mx::fast::rope(mx::astype(kt, mx::float32), rotary_dims, true, rope_base, 1.0f, cache.offset), kt.dtype());
+        }
 
         auto [k_all, v_all] = cache.update_and_fetch(kt, v);
         float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-        auto attn_out = mx::fast::scaled_dot_product_attention(
-            qt, k_all, v_all, scale, -1, T > 1 ? "causal" : "");
+        mx::array attn_out = (cache.has_left_pad && T == 1)
+            ? mx::fast::scaled_dot_product_attention(qt, k_all, v_all, scale, -1, "", cache.build_left_pad_mask())
+            : mx::fast::scaled_dot_product_attention(qt, k_all, v_all, scale, -1, T > 1 ? "causal" : "");
         attn_out = mx::reshape(mx::transpose(attn_out, {0, 2, 1, 3}), {B, T, qw});
         auto wo_out = wo.forward(gated_out_fused(attn_out, gate));
 
@@ -874,7 +989,7 @@ struct TowerLayer {
     }
 };
 
-// ---- Fish S1 DAC 44.1 kHz Causal Streaming Codec ---------------------------
+// ---- Fish S1 DAC 44.1 kHz Causal Streaming Codec (Native MLX NLC layout) ---
 
 struct FoldedConv1d {
     mx::array weight_mlx{0.0f}; // [out, k, in/g]
@@ -885,31 +1000,32 @@ struct FoldedConv1d {
     int eff_kernel = 1;
     int pad_left = 0;
 
-    mx::array forward_plain(const mx::array& x_ncl) const {
-        auto y = mx::conv1d(mx::swapaxes(x_ncl, 1, 2), weight_mlx, stride, 0, dilation, groups);
+    // Input/output in native MLX NLC layout: [B, L, C] (zero swapaxes!)
+    mx::array forward_plain(const mx::array& x_nlc) const {
+        auto y = mx::conv1d(x_nlc, weight_mlx, stride, 0, dilation, groups);
         if (bias.has_value()) y = mx::add(y, *bias);
-        return mx::swapaxes(y, 1, 2);
+        return y;
     }
 
-    mx::array forward_causal(const mx::array& x_ncl) const {
-        int len = x_ncl.shape(2);
+    mx::array forward_causal(const mx::array& x_nlc) const {
+        int len = x_nlc.shape(1);
         double n_frames = static_cast<double>(len - eff_kernel + pad_left) / stride + 1.0;
         int ideal = (static_cast<int>(std::ceil(n_frames)) - 1) * stride + (eff_kernel - pad_left);
         int extra = std::max(0, ideal - len);
-        auto xp = mx::pad(x_ncl, {{0, 0}, {0, 0}, {pad_left, extra}});
+        auto xp = mx::pad(x_nlc, {{0, 0}, {pad_left, extra}, {0, 0}});
         return forward_plain(xp);
     }
 
-    mx::array step_causal(const mx::array& x_ncl, std::optional<mx::array>& buf) const {
-        mx::array inp = x_ncl;
+    mx::array step_causal(const mx::array& x_nlc, std::optional<mx::array>& buf) const {
+        mx::array inp = x_nlc;
         if (pad_left > 0) {
             if (!buf.has_value()) {
-                inp = mx::pad(x_ncl, {{0, 0}, {0, 0}, {pad_left, 0}});
+                inp = mx::pad(x_nlc, {{0, 0}, {pad_left, 0}, {0, 0}});
             } else {
-                inp = mx::concatenate({*buf, x_ncl}, 2);
+                inp = mx::concatenate({*buf, x_nlc}, 1);
             }
-            int tot = inp.shape(2);
-            buf = mx::slice(inp, {0, 0, tot - pad_left}, {inp.shape(0), inp.shape(1), tot});
+            int tot = inp.shape(1);
+            buf = mx::slice(inp, {0, tot - pad_left, 0}, {inp.shape(0), tot, inp.shape(2)});
         }
         return forward_plain(inp);
     }
@@ -921,31 +1037,29 @@ struct FoldedConvTranspose1d {
     int stride = 1;
     int kernel_size = 1;
 
-    mx::array forward_raw(const mx::array& x_ncl) const {
-        auto y = mx::conv_transpose1d(mx::swapaxes(x_ncl, 1, 2), weight_mlx, stride, 0, 1, 0, 1);
+    // Input/output in native MLX NLC layout: [B, L, C] (zero swapaxes!)
+    mx::array forward_raw(const mx::array& x_nlc) const {
+        auto y = mx::conv_transpose1d(x_nlc, weight_mlx, stride, 0, 1, 0, 1);
         if (bias.has_value()) y = mx::add(y, *bias);
-        return mx::swapaxes(y, 1, 2);
+        return y;
     }
 
-    mx::array step_causal(const mx::array& x_ncl, std::optional<mx::array>& overlap) const {
-        auto y = forward_raw(x_ncl);
-        int valid = x_ncl.shape(2) * stride;
+    mx::array step_causal(const mx::array& x_nlc, std::optional<mx::array>& overlap) const {
+        auto y = forward_raw(x_nlc);
+        int valid = x_nlc.shape(1) * stride;
         if (overlap.has_value()) {
-            mx::array carry = *overlap;
-            if (bias.has_value()) {
-                carry = mx::subtract(carry, mx::reshape(*bias, {1, bias->shape(0), 1}));
-            }
-            int n = carry.shape(2);
-            auto head = mx::add(mx::slice(y, {0, 0, 0}, {y.shape(0), y.shape(1), n}), carry);
-            auto tail = mx::slice(y, {0, 0, n}, {y.shape(0), y.shape(1), y.shape(2)});
-            y = mx::concatenate({head, tail}, 2);
+            mx::array carry = bias.has_value() ? mx::subtract(*overlap, *bias) : *overlap;
+            int n = carry.shape(1);
+            auto head = mx::add(mx::slice(y, {0, 0, 0}, {y.shape(0), n, y.shape(2)}), carry);
+            auto tail = mx::slice(y, {0, n, 0}, {y.shape(0), y.shape(1), y.shape(2)});
+            y = mx::concatenate({head, tail}, 1);
         }
-        if (y.shape(2) > valid) {
-            overlap = mx::slice(y, {0, 0, valid}, {y.shape(0), y.shape(1), y.shape(2)});
+        if (y.shape(1) > valid) {
+            overlap = mx::slice(y, {0, valid, 0}, {y.shape(0), y.shape(1), y.shape(2)});
         } else {
             overlap = std::nullopt;
         }
-        return mx::slice(y, {0, 0, 0}, {y.shape(0), y.shape(1), valid});
+        return mx::slice(y, {0, 0, 0}, {y.shape(0), valid, y.shape(2)});
     }
 };
 
@@ -1024,9 +1138,9 @@ inline mx::array snake1d(const mx::array& x, const mx::array& alpha) {
 }
 
 struct DacResidualUnit {
-    mx::array alpha0{0.0f};
+    mx::array alpha0{0.0f}; // [1, 1, C] (NLC)
     FoldedConv1d conv1;
-    mx::array alpha2{0.0f};
+    mx::array alpha2{0.0f}; // [1, 1, C] (NLC)
     FoldedConv1d conv3;
 
     mx::array forward_causal(const mx::array& x) const {
@@ -1034,8 +1148,8 @@ struct DacResidualUnit {
         y = conv1.forward_causal(y);
         y = snake1d(y, alpha2);
         y = conv3.forward_causal(y);
-        int pad = x.shape(2) - y.shape(2);
-        mx::array xr = pad > 0 ? mx::slice(x, {0, 0, 0}, {x.shape(0), x.shape(1), x.shape(2) - pad}) : x;
+        int pad = x.shape(1) - y.shape(1);
+        mx::array xr = pad > 0 ? mx::slice(x, {0, 0, 0}, {x.shape(0), x.shape(1) - pad, x.shape(2)}) : x;
         return mx::add(xr, y);
     }
 
@@ -1056,12 +1170,11 @@ struct DacConvNeXt {
     LinearWeight pwconv2;
     mx::array gamma{0.0f};
 
+    // Native NLC: zero swapaxes!
     mx::array pointwise(const mx::array& inp, const mx::array& x) const {
-        auto h = mx::swapaxes(x, 1, 2);
-        h = mx::fast::layer_norm(h, norm_w, norm_b, 1e-6f);
+        auto h = mx::fast::layer_norm(x, norm_w, norm_b, 1e-6f);
         h = pwconv2.forward(gelu_approx(pwconv1.forward(h)));
-        h = mx::multiply(gamma, h);
-        return mx::add(inp, mx::swapaxes(h, 1, 2));
+        return mx::add(inp, mx::multiply(gamma, h));
     }
 
     mx::array forward_causal(const mx::array& x) const {
@@ -1073,15 +1186,25 @@ struct DacConvNeXt {
     }
 };
 
+inline std::pair<mx::array, mx::array> rotary_pair_fused(
+    const mx::array& x0, const mx::array& x1, const mx::array& f0, const mx::array& f1) {
+    static auto fn = mx::compile([](const std::vector<mx::array>& in) {
+        auto o0 = mx::subtract(mx::multiply(in[0], in[2]), mx::multiply(in[1], in[3]));
+        auto o1 = mx::add(mx::multiply(in[1], in[2]), mx::multiply(in[0], in[3]));
+        return std::vector<mx::array>{o0, o1};
+    }, true);
+    auto r = fn({x0, x1, f0, f1});
+    return {r[0], r[1]};
+}
+
 struct DacTransformerLayer {
     mx::array attn_norm{0.0f};
     LinearWeight wqkv;
     LinearWeight wo;
     mx::array attn_scale{0.0f};
     mx::array ffn_norm{0.0f};
-    LinearWeight w1;
+    LinearWeight w13; // fused [w1; w3]
     LinearWeight w2;
-    LinearWeight w3;
     mx::array ffn_scale{0.0f};
     int n_head = 16;
     int head_dim = 64;
@@ -1090,13 +1213,10 @@ struct DacTransformerLayer {
         auto sh = x.shape(); // [B, T, H, D]
         auto xs = mx::reshape(mx::astype(x, mx::float32), {sh[0], sh[1], sh[2], sh[3] / 2, 2});
         auto f = mx::reshape(freqs_cis, {1, sh[1], 1, sh[3] / 2, 2});
-        auto x0 = mx::squeeze(mx::slice(xs, {0, 0, 0, 0, 0}, {sh[0], sh[1], sh[2], sh[3] / 2, 1}), -1);
-        auto x1 = mx::squeeze(mx::slice(xs, {0, 0, 0, 0, 1}, {sh[0], sh[1], sh[2], sh[3] / 2, 2}), -1);
-        auto f0 = mx::squeeze(mx::slice(f, {0, 0, 0, 0, 0}, {1, sh[1], 1, sh[3] / 2, 1}), -1);
-        auto f1 = mx::squeeze(mx::slice(f, {0, 0, 0, 0, 1}, {1, sh[1], 1, sh[3] / 2, 2}), -1);
-        auto o0 = mx::subtract(mx::multiply(x0, f0), mx::multiply(x1, f1));
-        auto o1 = mx::add(mx::multiply(x1, f0), mx::multiply(x0, f1));
-        return mx::astype(mx::reshape(mx::stack({o0, o1}, -1), sh), x.dtype());
+        auto x_parts = mx::split(xs, 2, -1);
+        auto f_parts = mx::split(f, 2, -1);
+        auto [o0, o1] = rotary_pair_fused(x_parts[0], x_parts[1], f_parts[0], f_parts[1]);
+        return mx::astype(mx::reshape(mx::concatenate({o0, o1}, -1), sh), x.dtype());
     }
 
     mx::array attend(const mx::array& q, const mx::array& k, const mx::array& v, const mx::array& mask) const {
@@ -1109,10 +1229,8 @@ struct DacTransformerLayer {
         return wo.forward(mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {B, T, n_head * head_dim}));
     }
 
-    mx::array tf_rms(const mx::array& x, const mx::array& w) const {
-        auto xf = mx::astype(x, mx::float32);
-        auto out = mx::multiply(xf, mx::rsqrt(mx::add(mx::mean(mx::square(xf), -1, true), mx::array(1e-5f, mx::float32))));
-        return mx::multiply(mx::astype(out, x.dtype()), w);
+    static mx::array tf_rms(const mx::array& x, const mx::array& w) {
+        return mx::fast::rms_norm(x, w, 1e-5f);
     }
 
     mx::array forward(const mx::array& x, const mx::array& freqs, const mx::array& mask) const {
@@ -1123,7 +1241,8 @@ struct DacTransformerLayer {
         auto v = mx::reshape(qkv[2], {B, T, n_head, head_dim});
         auto h = mx::add(x, mx::multiply(attend(q, k, v, mask), attn_scale));
         auto fh = tf_rms(h, ffn_norm);
-        auto mlp = w2.forward(mx::multiply(silu(w1.forward(fh)), w3.forward(fh)));
+        auto w13_p = mx::split(w13.forward(fh), 2, -1);
+        auto mlp = w2.forward(swiglu_fused(w13_p[0], w13_p[1]));
         return mx::add(h, mx::multiply(mlp, ffn_scale));
     }
 
@@ -1154,7 +1273,8 @@ struct DacTransformerLayer {
         k = apply_rotary(k, freqs);
         auto h = mx::add(x, mx::multiply(attend(q, k, v, mask), attn_scale));
         auto fh = tf_rms(h, ffn_norm);
-        auto mlp = w2.forward(mx::multiply(silu(w1.forward(fh)), w3.forward(fh)));
+        auto w13_p = mx::split(w13.forward(fh), 2, -1);
+        auto mlp = w2.forward(swiglu_fused(w13_p[0], w13_p[1]));
         return mx::add(h, mx::multiply(mlp, ffn_scale));
     }
 };
@@ -1166,8 +1286,8 @@ struct DacWindowTransformer {
     int window_size = 128;
     int block_size = 4096;
 
-    mx::array forward_ncl(const mx::array& x_ncl) const {
-        auto x = mx::swapaxes(x_ncl, 1, 2); // [B, T, C]
+    // Native NLC [B, T, C]: zero swapaxes!
+    mx::array forward_nlc(mx::array x) const {
         int T = x.shape(1);
         auto freqs = mx::slice(freqs_cis, {0, 0, 0}, {T, freqs_cis.shape(1), 2});
         auto rows = mx::expand_dims(mx::arange(T, mx::int32), 1);
@@ -1181,10 +1301,7 @@ struct DacWindowTransformer {
         for (const auto& layer : layers) {
             x = layer.forward(x, freqs, mask);
         }
-        auto xf = mx::astype(x, mx::float32);
-        auto out = mx::multiply(xf, mx::rsqrt(mx::add(mx::mean(mx::square(xf), -1, true), mx::array(1e-5f, mx::float32))));
-        x = mx::multiply(mx::astype(out, x.dtype()), norm_w);
-        return mx::swapaxes(x, 1, 2);
+        return mx::fast::rms_norm(x, norm_w, 1e-5f);
     }
 
     struct StreamState {
@@ -1192,9 +1309,8 @@ struct DacWindowTransformer {
         int position = 0;
     };
 
-    mx::array step_ncl(const mx::array& x_ncl, StreamState& st) const {
+    mx::array step_nlc(mx::array x, StreamState& st) const {
         if (st.caches.size() != layers.size()) st.caches.resize(layers.size());
-        auto x = mx::swapaxes(x_ncl, 1, 2);
         int T = x.shape(1);
         int cached = st.caches[0].has_value() ? st.caches[0]->first.shape(1) : 0;
         int total = cached + T;
@@ -1213,10 +1329,7 @@ struct DacWindowTransformer {
         for (size_t i = 0; i < layers.size(); ++i) {
             x = layers[i].step(x, freqs, mask, st.caches[i], window_size);
         }
-        auto xf = mx::astype(x, mx::float32);
-        auto out = mx::multiply(xf, mx::rsqrt(mx::add(mx::mean(mx::square(xf), -1, true), mx::array(1e-5f, mx::float32))));
-        x = mx::multiply(mx::astype(out, x.dtype()), norm_w);
-        return mx::swapaxes(x, 1, 2);
+        return mx::fast::rms_norm(x, norm_w, 1e-5f);
     }
 };
 
@@ -1226,15 +1339,15 @@ struct DacVQ {
     mx::array codebook{0.0f}; // [vocab, 8]
 
     mx::array from_codes(const mx::array& ids) const {
-        // ids: [B, T] -> [B, 8, T] -> out_proj -> [B, 1024, T]
-        auto emb = mx::swapaxes(mx::take(codebook, ids, 0), 1, 2);
+        // ids: [B, T] -> [B, T, 8] (already NLC!) -> out_proj -> [B, T, 1024]
+        auto emb = mx::take(codebook, ids, 0);
         return out_proj.forward_plain(emb);
     }
 
-    std::pair<mx::array, mx::array> encode(const mx::array& z_ncl) const {
-        auto z_e = in_proj.forward_plain(z_ncl); // [B, D, T]
-        int B = z_e.shape(0), D = z_e.shape(1), T = z_e.shape(2);
-        auto enc = mx::reshape(mx::swapaxes(z_e, 1, 2), {B * T, D});
+    std::pair<mx::array, mx::array> encode(const mx::array& z_nlc) const {
+        auto z_e = in_proj.forward_plain(z_nlc); // [B, T, D]
+        int B = z_e.shape(0), T = z_e.shape(1), D = z_e.shape(2);
+        auto enc = mx::reshape(z_e, {B * T, D});
         auto enc_n = mx::divide(enc, mx::maximum(mx::sqrt(mx::sum(mx::square(enc), 1, true)), mx::array(1e-12f, enc.dtype())));
         auto cb_n = mx::divide(codebook, mx::maximum(mx::sqrt(mx::sum(mx::square(codebook), 1, true)), mx::array(1e-12f, codebook.dtype())));
         auto dist = mx::add(
@@ -1249,7 +1362,7 @@ struct DacVQ {
 
 struct DacEncoderBlock {
     DacResidualUnit res0, res1, res2;
-    mx::array snake_alpha{0.0f};
+    mx::array snake_alpha{0.0f}; // [1, 1, C] (NLC)
     FoldedConv1d down_conv;
     std::optional<DacWindowTransformer> transformer;
 
@@ -1260,14 +1373,14 @@ struct DacEncoderBlock {
         h = snake1d(h, snake_alpha);
         h = down_conv.forward_causal(h);
         if (transformer.has_value()) {
-            h = transformer->forward_ncl(h);
+            h = transformer->forward_nlc(h);
         }
         return h;
     }
 };
 
 struct DacDecoderBlock {
-    mx::array snake_alpha{0.0f};
+    mx::array snake_alpha{0.0f}; // [1, 1, C] (NLC)
     FoldedConvTranspose1d up_conv;
     DacResidualUnit res0, res1, res2;
 
@@ -1287,6 +1400,11 @@ struct DacDecoderBlock {
         return h;
     }
 };
+
+inline mx::array load_snake_alpha_nlc(
+    const std::unordered_map<std::string, mx::array>& map, const std::string& key) {
+    return mx::reshape(must_get(map, key), {1, 1, -1});
+}
 
 DacWindowTransformer load_dac_transformer(
     const std::unordered_map<std::string, mx::array>& map,
@@ -1308,9 +1426,11 @@ DacWindowTransformer load_dac_transformer(
         l.wo = load_linear(map, lp + ".attention.wo");
         l.attn_scale = must_get(map, lp + ".attention_layer_scale.gamma");
         l.ffn_norm = must_get(map, lp + ".ffn_norm.weight");
-        l.w1 = load_linear(map, lp + ".feed_forward.w1");
+        l.w13 = fuse_linears({
+            load_linear(map, lp + ".feed_forward.w1"),
+            load_linear(map, lp + ".feed_forward.w3"),
+        });
         l.w2 = load_linear(map, lp + ".feed_forward.w2");
-        l.w3 = load_linear(map, lp + ".feed_forward.w3");
         l.ffn_scale = must_get(map, lp + ".ffn_layer_scale.gamma");
     }
     return tf;
@@ -1318,9 +1438,9 @@ DacWindowTransformer load_dac_transformer(
 
 DacResidualUnit load_res_unit(const std::unordered_map<std::string, mx::array>& map, const std::string& prefix, int dilation) {
     DacResidualUnit u;
-    u.alpha0 = must_get(map, prefix + ".block.0.alpha");
+    u.alpha0 = load_snake_alpha_nlc(map, prefix + ".block.0.alpha");
     u.conv1 = load_wn_conv1d(map, prefix + ".block.1", 1, dilation, 1);
-    u.alpha2 = must_get(map, prefix + ".block.2.alpha");
+    u.alpha2 = load_snake_alpha_nlc(map, prefix + ".block.2.alpha");
     u.conv3 = load_wn_conv1d(map, prefix + ".block.3", 1, 1, 1);
     return u;
 }
@@ -1375,13 +1495,13 @@ struct FishS1Dac {
             eb.res0 = load_res_unit(raw_map, bp + ".block.0", 1);
             eb.res1 = load_res_unit(raw_map, bp + ".block.1", 3);
             eb.res2 = load_res_unit(raw_map, bp + ".block.2", 9);
-            eb.snake_alpha = must_get(raw_map, bp + ".block.3.alpha");
+            eb.snake_alpha = load_snake_alpha_nlc(raw_map, bp + ".block.3.alpha");
             eb.down_conv = load_wn_conv1d(raw_map, bp + ".block.4", enc_strides[i], 1, 1);
             if (i == 3) {
                 eb.transformer = load_dac_transformer(raw_map, bp + ".block.5", 4, 16, 64, 512, 16384);
             }
         }
-        enc_out_snake = must_get(raw_map, "encoder.block.5.alpha");
+        enc_out_snake = load_snake_alpha_nlc(raw_map, "encoder.block.5.alpha");
         enc_out_conv = load_wn_conv1d(raw_map, "encoder.block.6", 1, 1, 1);
 
         q_down0 = load_wn_conv1d(raw_map, "quantizer.downsample.0.0", 2, 1, 1);
@@ -1417,21 +1537,38 @@ struct FishS1Dac {
         for (int i = 0; i < 4; ++i) {
             std::string bp = "decoder.model." + std::to_string(i + 1);
             auto& db = dec_blocks[i];
-            db.snake_alpha = must_get(raw_map, bp + ".block.0.alpha");
+            db.snake_alpha = load_snake_alpha_nlc(raw_map, bp + ".block.0.alpha");
             db.up_conv = load_wn_conv_t1d(raw_map, bp + ".block.1", dec_strides[i]);
             db.res0 = load_res_unit(raw_map, bp + ".block.2", 1);
             db.res1 = load_res_unit(raw_map, bp + ".block.3", 3);
             db.res2 = load_res_unit(raw_map, bp + ".block.4", 9);
         }
-        dec_out_snake = must_get(raw_map, "decoder.model.5.alpha");
+        dec_out_snake = load_snake_alpha_nlc(raw_map, "decoder.model.5.alpha");
         dec_out_conv = load_wn_conv1d(raw_map, "decoder.model.6", 1, 1, 1);
 
-        // Materialize all folded conv weights immediately
+        // Materialize all folded conv weights, NLC alphas, and fused DAC transformer w13 immediately
         std::vector<mx::array> to_eval = {
-            enc_in.weight_mlx, enc_out_conv.weight_mlx, q_down0.weight_mlx, q_down1.weight_mlx,
-            q_up0.weight_mlx, q_up1.weight_mlx, dec_in.weight_mlx, dec_out_conv.weight_mlx,
+            enc_in.weight_mlx, enc_out_snake, enc_out_conv.weight_mlx, q_down0.weight_mlx, q_down1.weight_mlx,
+            q_up0.weight_mlx, q_up1.weight_mlx, dec_in.weight_mlx, dec_out_snake, dec_out_conv.weight_mlx,
             sem_vq.in_proj.weight_mlx, sem_vq.out_proj.weight_mlx
         };
+        auto push_tf = [&](const DacWindowTransformer& tf) {
+            for (const auto& l : tf.layers) to_eval.push_back(l.w13.weight);
+        };
+        push_tf(q_pre);
+        push_tf(q_post);
+        for (const auto& eb : enc_blocks) {
+            to_eval.push_back(eb.snake_alpha);
+            to_eval.push_back(eb.down_conv.weight_mlx);
+            if (eb.transformer) push_tf(*eb.transformer);
+        }
+        for (const auto& db : dec_blocks) {
+            to_eval.push_back(db.snake_alpha);
+            to_eval.push_back(db.up_conv.weight_mlx);
+            to_eval.push_back(db.res0.alpha0); to_eval.push_back(db.res0.alpha2);
+            to_eval.push_back(db.res1.alpha0); to_eval.push_back(db.res1.alpha2);
+            to_eval.push_back(db.res2.alpha0); to_eval.push_back(db.res2.alpha2);
+        }
         for (const auto& vq : res_vqs) {
             to_eval.push_back(vq.in_proj.weight_mlx);
             to_eval.push_back(vq.out_proj.weight_mlx);
@@ -1439,20 +1576,20 @@ struct FishS1Dac {
         mx::eval(to_eval);
     }
 
-    // Encode mono 44.1kHz float PCM -> [10, frames] int32
+    // Encode mono 44.1kHz float PCM -> [10, frames] int32 (native NLC)
     mx::array encode(const float* pcm, size_t n_samples) const {
-        auto x = mx::array(pcm, {1, 1, static_cast<int>(n_samples)}, mx::float32);
+        auto x = mx::array(pcm, {1, static_cast<int>(n_samples), 1}, mx::float32);
         int right_pad = static_cast<int>(std::ceil(static_cast<double>(n_samples) / FRAME_LENGTH)) * FRAME_LENGTH
             - static_cast<int>(n_samples);
         if (right_pad > 0) {
-            x = mx::pad(x, {{0, 0}, {0, 0}, {0, right_pad}});
+            x = mx::pad(x, {{0, 0}, {0, right_pad}, {0, 0}});
         }
         auto z = enc_in.forward_causal(x);
         for (const auto& eb : enc_blocks) z = eb.forward(z);
         z = enc_out_conv.forward_causal(snake1d(z, enc_out_snake));
         z = q_down_cn0.forward_causal(q_down0.forward_causal(z));
         z = q_down_cn1.forward_causal(q_down1.forward_causal(z));
-        z = q_pre.forward_ncl(z);
+        z = q_pre.forward_nlc(z);
 
         auto [sem_zq, sem_ids] = sem_vq.encode(z);
         auto residual = mx::subtract(z, sem_zq);
@@ -1471,7 +1608,7 @@ struct FishS1Dac {
     }
 
     // Decode a single trajectory `[10 * num_frames]` (codebook-major) in streaming 64-frame chunks.
-    // B=1 streaming fits inside Apple Silicon SLC/L2 cache (~140ms/take vs ~5s when batched at B=4).
+    // Runs 100% in native MLX NLC layout (zero swapaxes!) and fits Apple Silicon SLC/L2 cache.
     std::vector<float> decode_codes(const int32_t* codes_cb_major, size_t num_frames) const {
         std::vector<float> pcm;
         if (num_frames == 0) return pcm;
@@ -1500,7 +1637,7 @@ struct FishS1Dac {
                                    mx::array(0, mx::int32), mx::array(1023, mx::int32));
                 z_q = mx::add(z_q, res_vqs[i].from_codes(ci));
             }
-            z_q = q_post.step_ncl(z_q, post_st);
+            z_q = q_post.step_nlc(z_q, post_st);
             z_q = q_up_cn0.step(q_up0.step_causal(z_q, up0_ov), up0_cn_buf);
             z_q = q_up_cn1.step(q_up1.step_causal(z_q, up1_ov), up1_cn_buf);
 
@@ -1629,21 +1766,51 @@ mx::array sample_top_k_top_p(
     return run_sample({logits, mx::array(temp, mx::float32), mx::array(top_p, mx::float32), rng_key})[0];
 }
 
-// ---- LRU Voice Prefix Cache ------------------------------------------------
+// ---- Multi-Level Prefix Cache (RAM LRU + Persistent Disk KV + Re-Roll Line Cache)
+
+std::string fnv1a_64_hex(const void* data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+    }
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf);
+}
 
 struct VoicePrefixLRU {
     size_t capacity = 6;
+    fs::path disk_dir;
     std::list<std::pair<std::string, ModelCaches>> items;
     std::unordered_map<std::string, decltype(items)::iterator> index;
 
-    std::optional<ModelCaches> get_copy(const std::string& key) {
-        auto it = index.find(key);
-        if (it == index.end()) return std::nullopt;
-        items.splice(items.begin(), items, it->second);
-        return it->second->second.snapshot();
+    fs::path disk_path_for(const std::string& key) const {
+        return disk_dir / ("prefix_" + fnv1a_64_hex(key.data(), key.size()) + ".safetensors");
     }
 
-    void put(const std::string& key, ModelCaches snapshot) {
+    std::optional<ModelCaches> get_copy(
+        const std::string& key,
+        const std::vector<bool>& backbone_is_linear,
+        size_t num_tower_layers) {
+        auto it = index.find(key);
+        if (it != index.end()) {
+            items.splice(items.begin(), items, it->second);
+            return it->second->second.snapshot();
+        }
+        if (!disk_dir.empty()) {
+            auto loaded = ModelCaches::load_from_safetensors(
+                disk_path_for(key), key, backbone_is_linear, num_tower_layers);
+            if (loaded.has_value()) {
+                put_ram(key, loaded->snapshot());
+                return loaded;
+            }
+        }
+        return std::nullopt;
+    }
+
+    void put_ram(const std::string& key, ModelCaches snapshot) {
         if (capacity == 0) return;
         auto it = index.find(key);
         if (it != index.end()) {
@@ -1651,6 +1818,59 @@ struct VoicePrefixLRU {
             index.erase(it);
         }
         items.emplace_front(key, std::move(snapshot));
+        index[key] = items.begin();
+        while (items.size() > capacity) {
+            auto last = std::prev(items.end());
+            index.erase(last->first);
+            items.pop_back();
+        }
+    }
+
+    void put(const std::string& key, ModelCaches snapshot) {
+        if (!disk_dir.empty()) {
+            try {
+                snapshot.save_to_safetensors(disk_path_for(key), key);
+            } catch (...) {
+                // Non-fatal: RAM cache still succeeds even if disk cache directory is read-only
+            }
+        }
+        put_ram(key, std::move(snapshot));
+    }
+
+    void clear() {
+        items.clear();
+        index.clear();
+    }
+};
+
+struct CachedLinePrefix {
+    ModelCaches caches;
+    mx::array hidden_b1{0.0f};
+};
+
+struct LinePrefixLRU {
+    size_t capacity = 4;
+    std::list<std::pair<std::string, CachedLinePrefix>> items;
+    std::unordered_map<std::string, decltype(items)::iterator> index;
+
+    std::optional<CachedLinePrefix> get_copy(const std::string& key) {
+        auto it = index.find(key);
+        if (it == index.end()) return std::nullopt;
+        items.splice(items.begin(), items, it->second);
+        CachedLinePrefix copy;
+        copy.caches = it->second->second.caches.snapshot();
+        copy.hidden_b1 = it->second->second.hidden_b1;
+        return copy;
+    }
+
+    void put(const std::string& key, CachedLinePrefix entry) {
+        if (capacity == 0) return;
+        auto it = index.find(key);
+        if (it != index.end()) {
+            items.erase(it->second);
+            index.erase(it);
+        }
+        items.emplace_front(key, std::move(entry));
         index[key] = items.begin();
         while (items.size() > capacity) {
             auto last = std::prev(items.end());
@@ -1670,7 +1890,6 @@ struct VoicePrefixLRU {
 struct QuattsDrama3Handle {
     std::mutex mu;
     QuattsDrama3Config cfg;
-    mx::fast::CustomKernelFunction gdn_kernel;
 
     // Backbone
     mx::array embed_tokens{0.0f};
@@ -1688,8 +1907,12 @@ struct QuattsDrama3Handle {
     // Codec
     FishS1Dac codec;
 
-    // LRU `.qvoice` system prefix cache
+    // Multi-level prefix caches:
+    //  1) `.qvoice` system prefix cache (RAM LRU + optional persistent safetensors disk store)
+    //  2) Re-Roll line-level prefix cache (skips BOTH system + user prefill on repeated rerolls!)
     VoicePrefixLRU prefix_cache;
+    LinePrefixLRU line_cache;
+    std::vector<bool> backbone_is_linear;
 
     mx::array is_semantic(const mx::array& tokens) const {
         return mx::logical_and(
@@ -1727,7 +1950,7 @@ struct QuattsDrama3Handle {
         auto h_in = fp32_rms_norm(x, layers[0].input_layernorm, layers[0].eps);
         for (size_t i = 0; i < layers.size(); ++i) {
             auto r = layers[i].is_linear
-                ? layers[i].linear_attn->forward(h_in, b_cache[i], gdn_kernel)
+                ? layers[i].linear_attn->forward(h_in, b_cache[i])
                 : layers[i].self_attn->forward(h_in, b_cache[i].kv);
             auto [h, h_post] = add_rms_norm_fused(x, r, layers[i].post_attention_layernorm, layers[i].eps);
             auto m = layers[i].mlp.forward(h_post);
@@ -1882,7 +2105,16 @@ QuattsDrama3Handle* quatts_drama3_load(
         auto h = std::make_unique<QuattsDrama3Handle>();
         h->cfg = *cfg;
         h->prefix_cache.capacity = static_cast<size_t>(std::max(0, cfg->max_prefix_cache_voices));
-        h->gdn_kernel = make_gated_delta_kernel();
+        h->line_cache.capacity = std::min<size_t>(4, std::max<size_t>(1, h->prefix_cache.capacity));
+        if (cfg->prefix_cache_dir && cfg->prefix_cache_dir[0] != '\0') {
+            h->prefix_cache.disk_dir = fs::path(cfg->prefix_cache_dir);
+        } else if (const char* env_dir = std::getenv("QUATTS_PREFIX_CACHE_DIR"); env_dir && env_dir[0] != '\0') {
+            h->prefix_cache.disk_dir = fs::path(env_dir);
+        }
+        h->backbone_is_linear.resize(cfg->num_hidden_layers);
+        for (int i = 0; i < cfg->num_hidden_layers; ++i) {
+            h->backbone_is_linear[i] = ((i + 1) % cfg->full_attention_interval) != 0;
+        }
 
         // Collect all model-*.safetensors shards in sorted order
         std::vector<fs::path> shards;
@@ -2154,6 +2386,161 @@ void quatts_drama3_free_codes(int32_t* codes_flat) {
     std::free(codes_flat);
 }
 
+namespace {
+
+void run_batched_decode_and_dac(
+    QuattsDrama3Handle* handle,
+    ModelCaches& live_caches,
+    const mx::array& hidden,
+    const mx::array& last_frame,
+    const mx::array& history,
+    const std::vector<uint64_t>& seeds,
+    size_t max_frames,
+    float temperature,
+    float top_p,
+    int32_t top_k,
+    bool cache_hit,
+    bool line_hit,
+    std::chrono::steady_clock::time_point t0,
+    std::chrono::steady_clock::time_point t_after_prefill,
+    QuattsBatchResult* out_result) {
+    int B = static_cast<int>(seeds.size());
+    int W = 1 + handle->cfg.tower_num_codebooks;
+
+    uint64_t mixed_seed = seeds[0];
+    for (size_t i = 1; i < seeds.size(); ++i) {
+        mixed_seed ^= seeds[i] * 0x9E3779B97F4A7C15ULL + (i << 6);
+    }
+    auto rng_key = mx::random::key(mixed_seed);
+    int draws_per_step = 2 + (handle->cfg.tower_num_codebooks - 1);
+
+    auto next_step_keys = [&]() {
+        auto split_pair = mx::random::split(rng_key);
+        rng_key = split_pair.first;
+        return mx::random::split(split_pair.second, draws_per_step);
+    };
+
+    // Async pipelined batched autoregressive decode loop
+    auto pending = handle->decode_step(
+        hidden, last_frame, history, live_caches,
+        temperature, top_k, top_p, next_step_keys());
+    mx::async_eval({pending.new_frame, pending.next_hidden, pending.history, pending.main_tok});
+
+    std::vector<bool> finished(B, false);
+    std::vector<mx::array> all_step_frames;
+    all_step_frames.reserve(max_frames);
+    std::vector<std::vector<int32_t>> step_main_tokens;
+    step_main_tokens.reserve(max_frames);
+    int remaining = B;
+
+    for (size_t step = 0; step < max_frames && remaining > 0; ++step) {
+        auto cur = std::move(pending);
+        if (step + 1 < max_frames) {
+            pending = handle->decode_step(
+                cur.next_hidden, cur.new_frame, cur.history, live_caches,
+                temperature, top_k, top_p, next_step_keys());
+            mx::async_eval({pending.new_frame, pending.next_hidden, pending.history, pending.main_tok});
+        }
+
+        mx::eval(cur.main_tok);
+        const int32_t* main_ptr = cur.main_tok.data<int32_t>();
+        std::vector<int32_t> toks(main_ptr, main_ptr + B);
+        for (int b = 0; b < B; ++b) {
+            if (!finished[b] && toks[b] == handle->cfg.eos_id) {
+                finished[b] = true;
+                --remaining;
+            }
+        }
+        all_step_frames.push_back(cur.new_frame);
+        step_main_tokens.push_back(std::move(toks));
+    }
+
+    // Release decode caches before bulk frame readback & DAC decoding
+    live_caches = ModelCaches{};
+
+    int n_cb = handle->cfg.tower_num_codebooks;
+    std::vector<std::vector<int32_t>> per_take_frames(B);
+    if (!all_step_frames.empty()) {
+        auto stacked = mx::contiguous(mx::concatenate(all_step_frames, 1)); // [B, S, 11]
+        mx::eval(stacked);
+        const int32_t* flat = stacked.data<int32_t>();
+        size_t S = all_step_frames.size();
+        for (int b = 0; b < B; ++b) {
+            std::optional<std::vector<int32_t>> held;
+            bool hit_eos = false;
+            for (size_t s = 0; s < S; ++s) {
+                int32_t tok = step_main_tokens[s][b];
+                if (tok == handle->cfg.eos_id) {
+                    hit_eos = true;
+                    break;
+                }
+                if (held.has_value()) {
+                    per_take_frames[b].insert(per_take_frames[b].end(), held->begin(), held->end());
+                    held = std::nullopt;
+                }
+                const int32_t* row = flat + (b * S + s) * W + 1;
+                if (tok == handle->cfg.semantic_begin) {
+                    held = std::vector<int32_t>(row, row + n_cb);
+                } else {
+                    per_take_frames[b].insert(per_take_frames[b].end(), row, row + n_cb);
+                }
+            }
+            if (!hit_eos && held.has_value()) {
+                per_take_frames[b].insert(per_take_frames[b].end(), held->begin(), held->end());
+            }
+        }
+    }
+    mx::clear_cache();
+
+    auto t_after_ar = std::chrono::steady_clock::now();
+
+    // Cache-resident B=1 native NLC streaming Fish S1 DAC decode per take
+    auto* takes = static_cast<QuattsTakeResult*>(std::calloc(seeds.size(), sizeof(QuattsTakeResult)));
+    for (int b = 0; b < B; ++b) {
+        size_t n_fr = per_take_frames[b].size() / n_cb;
+        std::vector<int32_t> codes_cb(n_cb * n_fr);
+        for (size_t f = 0; f < n_fr; ++f) {
+            for (int cb = 0; cb < n_cb; ++cb) {
+                codes_cb[cb * n_fr + f] = per_take_frames[b][f * n_cb + cb];
+            }
+        }
+        auto pcm = handle->codec.decode_codes(codes_cb.data(), n_fr);
+        takes[b].seed = seeds[b];
+        takes[b].num_frames = n_fr;
+        takes[b].num_samples = pcm.size();
+        if (!pcm.empty()) {
+            takes[b].pcm_f32 = static_cast<float*>(std::malloc(pcm.size() * sizeof(float)));
+            std::memcpy(takes[b].pcm_f32, pcm.data(), pcm.size() * sizeof(float));
+        }
+        if (!codes_cb.empty()) {
+            takes[b].codes_flat = static_cast<int32_t*>(std::malloc(codes_cb.size() * sizeof(int32_t)));
+            std::memcpy(takes[b].codes_flat, codes_cb.data(), codes_cb.size() * sizeof(int32_t));
+        }
+    }
+    mx::clear_cache();
+
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsed = std::chrono::duration<double>(t1 - t0).count();
+    if (std::getenv("QUATTS_PROFILE") != nullptr) {
+        double pre_ms = std::chrono::duration<double, std::milli>(t_after_prefill - t0).count();
+        double ar_ms = std::chrono::duration<double, std::milli>(t_after_ar - t_after_prefill).count();
+        double dac_ms = std::chrono::duration<double, std::milli>(t1 - t_after_ar).count();
+        size_t steps = all_step_frames.size();
+        std::fprintf(stderr,
+            "[QUATTS_PROFILE] B=%d hit=%d line_hit=%d steps=%zu | prefill=%.1fms | ar=%.1fms (%.2fms/step) | dac=%.1fms | total=%.1fms\n",
+            B, cache_hit ? 1 : 0, line_hit ? 1 : 0, steps, pre_ms, ar_ms,
+            steps ? (ar_ms / steps) : 0.0, dac_ms, elapsed * 1000.0);
+    }
+
+    out_result->takes = takes;
+    out_result->num_takes = seeds.size();
+    out_result->prefix_cache_hit = cache_hit ? 1 : 0;
+    out_result->elapsed_sec = elapsed;
+    out_result->peak_memory_gb = static_cast<double>(mx::get_peak_memory()) / 1e9;
+}
+
+} // namespace
+
 int32_t quatts_drama3_synthesize_batch(
     QuattsDrama3Handle* handle,
     const int32_t* frames_flat,
@@ -2183,177 +2570,182 @@ int32_t quatts_drama3_synthesize_batch(
         int B = static_cast<int>(batch_size);
 
         auto frames = mx::array(frames_flat, {1, T, W}, mx::int32);
-
-        // 1. Lookup or prefill `.qvoice` system prefix cache!
         std::string pkey = prefix_key ? std::string(prefix_key) : "";
-        bool cache_hit = false;
-        ModelCaches caches;
-        if (!pkey.empty()) {
-            auto hit = handle->prefix_cache.get_copy(pkey);
-            if (hit.has_value()) {
-                caches = std::move(*hit);
-                cache_hit = true;
-            }
-        }
-        if (!cache_hit) {
-            caches = handle->make_empty_caches();
-            handle->prefill_range(frames, caches, 0, sys_rows);
-            if (!pkey.empty()) {
-                handle->prefix_cache.put(pkey, caches.snapshot());
-            }
-        }
+        std::string lkey = pkey + "|" + fnv1a_64_hex(frames_flat, num_rows * W * sizeof(int32_t));
 
-        // 2. Prefill user prompt ONCE at B=1!
-        auto hidden_b1 = handle->prefill_range(frames, caches, sys_rows, T);
+        bool cache_hit = false;
+        bool line_hit = false;
+        ModelCaches caches;
+        mx::array hidden_b1{0.0f};
+
+        // Level-2 fast path: Re-Roll line-level cache hit skips BOTH system AND user prefill!
+        auto lhit = handle->line_cache.get_copy(lkey);
+        if (lhit.has_value()) {
+            caches = std::move(lhit->caches);
+            hidden_b1 = std::move(lhit->hidden_b1);
+            cache_hit = true;
+            line_hit = true;
+        } else {
+            // Level-1: `.qvoice` system prefix cache (RAM LRU -> optional persistent disk safetensors)
+            if (!pkey.empty()) {
+                auto hit = handle->prefix_cache.get_copy(
+                    pkey, handle->backbone_is_linear, handle->shared_layers.size() + handle->residual_layers.size());
+                if (hit.has_value()) {
+                    caches = std::move(*hit);
+                    cache_hit = true;
+                }
+            }
+            if (!cache_hit) {
+                caches = handle->make_empty_caches();
+                handle->prefill_range(frames, caches, 0, sys_rows);
+                if (!pkey.empty()) {
+                    handle->prefix_cache.put(pkey, caches.snapshot());
+                }
+            }
+            // Prefill user prompt ONCE at B=1 and store in Re-Roll line cache
+            hidden_b1 = handle->prefill_range(frames, caches, sys_rows, T);
+            CachedLinePrefix entry;
+            entry.caches = caches.snapshot();
+            entry.hidden_b1 = hidden_b1;
+            handle->line_cache.put(lkey, std::move(entry));
+        }
         auto t_after_prefill = std::chrono::steady_clock::now();
 
-        // 3. Tile state from B=1 -> B=batch_size for shared-prefix Batch Best-of-N!
+        // Tile state from B=1 -> B=batch_size for shared-prefix Batch Best-of-N
         ModelCaches live_caches = (B > 1) ? caches.tile_batch(B) : std::move(caches);
         auto hidden = (B > 1) ? mx::repeat(hidden_b1, B, 0) : hidden_b1;
         auto last_frame_b1 = mx::slice(frames, {0, T - 1, 0}, {1, T, W});
         auto last_frame = (B > 1) ? mx::repeat(last_frame_b1, B, 0) : last_frame_b1;
 
         int hist_start = std::max(0, T - RAS_WINDOW);
-        auto hist_1d = mx::squeeze(mx::slice(frames, {0, hist_start, 0}, {1, T, 1}), -1); // [1, len]
+        auto hist_1d = mx::squeeze(mx::slice(frames, {0, hist_start, 0}, {1, T, 1}), -1);
         if (hist_1d.shape(1) < RAS_WINDOW) {
             hist_1d = mx::pad(hist_1d, {{0, 0}, {RAS_WINDOW - hist_1d.shape(1), 0}});
         }
         auto history = (B > 1) ? mx::repeat(hist_1d, B, 0) : hist_1d;
 
-        // Deterministic seed mixed across batch items via master key
-        uint64_t mixed_seed = seeds[0];
-        for (size_t i = 1; i < batch_size; ++i) {
-            mixed_seed ^= seeds[i] * 0x9E3779B97F4A7C15ULL + (i << 6);
-        }
-        auto rng_key = mx::random::key(mixed_seed);
-        int draws_per_step = 2 + (handle->cfg.tower_num_codebooks - 1);
-
-        auto next_step_keys = [&]() {
-            auto split_pair = mx::random::split(rng_key);
-            rng_key = split_pair.first;
-            return mx::random::split(split_pair.second, draws_per_step);
-        };
-
-        // 4. Async pipelined batched autoregressive decode loop
-        auto pending = handle->decode_step(
-            hidden, last_frame, history, live_caches,
-            temperature, top_k, top_p, next_step_keys());
-        mx::async_eval({pending.new_frame, pending.next_hidden, pending.history, pending.main_tok});
-
-        std::vector<bool> finished(B, false);
-        std::vector<mx::array> all_step_frames;
-        all_step_frames.reserve(max_frames);
-        std::vector<std::vector<int32_t>> step_main_tokens;
-        step_main_tokens.reserve(max_frames);
-        int remaining = B;
-
-        for (size_t step = 0; step < max_frames && remaining > 0; ++step) {
-            auto cur = std::move(pending);
-            if (step + 1 < max_frames) {
-                pending = handle->decode_step(
-                    cur.next_hidden, cur.new_frame, cur.history, live_caches,
-                    temperature, top_k, top_p, next_step_keys());
-                mx::async_eval({pending.new_frame, pending.next_hidden, pending.history, pending.main_tok});
-            }
-
-            // ONLY synchronize `main_tok` to check EOS; keep `cur.new_frame` resident on GPU until EOS!
-            mx::eval(cur.main_tok);
-            const int32_t* main_ptr = cur.main_tok.data<int32_t>();
-            std::vector<int32_t> toks(main_ptr, main_ptr + B);
-            for (int b = 0; b < B; ++b) {
-                if (!finished[b] && toks[b] == handle->cfg.eos_id) {
-                    finished[b] = true;
-                    --remaining;
-                }
-            }
-            all_step_frames.push_back(cur.new_frame);
-            step_main_tokens.push_back(std::move(toks));
-        }
-
-        // Release decode caches before bulk frame readback & DAC decoding
-        live_caches = ModelCaches{};
-
-        // Bulk single GPU->CPU copy of all generated frames `[S, B, 11]`
-        int n_cb = handle->cfg.tower_num_codebooks;
-        std::vector<std::vector<int32_t>> per_take_frames(B);
-        if (!all_step_frames.empty()) {
-            auto stacked = mx::contiguous(mx::concatenate(all_step_frames, 1)); // [B, S, 11]
-            mx::eval(stacked);
-            const int32_t* flat = stacked.data<int32_t>();
-            size_t S = all_step_frames.size();
-            for (int b = 0; b < B; ++b) {
-                std::optional<std::vector<int32_t>> held;
-                bool hit_eos = false;
-                for (size_t s = 0; s < S; ++s) {
-                    int32_t tok = step_main_tokens[s][b];
-                    if (tok == handle->cfg.eos_id) {
-                        hit_eos = true;
-                        break;
-                    }
-                    if (held.has_value()) {
-                        per_take_frames[b].insert(per_take_frames[b].end(), held->begin(), held->end());
-                        held = std::nullopt;
-                    }
-                    const int32_t* row = flat + (b * S + s) * W + 1;
-                    if (tok == handle->cfg.semantic_begin) {
-                        held = std::vector<int32_t>(row, row + n_cb);
-                    } else {
-                        per_take_frames[b].insert(per_take_frames[b].end(), row, row + n_cb);
-                    }
-                }
-                if (!hit_eos && held.has_value()) {
-                    per_take_frames[b].insert(per_take_frames[b].end(), held->begin(), held->end());
-                }
-            }
-        }
+        std::vector<uint64_t> seed_vec(seeds, seeds + batch_size);
+        run_batched_decode_and_dac(
+            handle, live_caches, hidden, last_frame, history,
+            seed_vec, max_frames, temperature, top_p, top_k,
+            cache_hit, line_hit, t0, t_after_prefill, out_result);
+        return 0;
+    } catch (const std::exception& e) {
         mx::clear_cache();
+        write_err(err_buf, err_buf_len, e.what());
+        return -1;
+    }
+}
 
-        auto t_after_ar = std::chrono::steady_clock::now();
+int32_t quatts_drama3_synthesize_multi_line(
+    QuattsDrama3Handle* handle,
+    const QuattsLinePrompt* lines,
+    size_t num_lines,
+    const char* prefix_key,
+    size_t max_frames,
+    float temperature,
+    float top_p,
+    int32_t top_k,
+    QuattsBatchResult* out_result,
+    char* err_buf,
+    size_t err_buf_len) {
+    if (!handle || !lines || num_lines == 0 || !out_result) {
+        write_err(err_buf, err_buf_len, "Invalid arguments to synthesize_multi_line");
+        return -1;
+    }
+    if (num_lines == 1) {
+        uint64_t seed = lines[0].seed;
+        return quatts_drama3_synthesize_batch(
+            handle, lines[0].frames_flat, lines[0].num_rows, lines[0].system_rows,
+            prefix_key, &seed, 1, max_frames, temperature, top_p, top_k,
+            out_result, err_buf, err_buf_len);
+    }
+    try {
+        std::lock_guard<std::mutex> lock(handle->mu);
+        auto t0 = std::chrono::steady_clock::now();
 
-        // 5. Decode each trajectory via cache-resident B=1 causal streaming Fish S1 DAC
-        auto* takes = static_cast<QuattsTakeResult*>(std::calloc(batch_size, sizeof(QuattsTakeResult)));
+        int W = 1 + handle->cfg.tower_num_codebooks;
+        int B = static_cast<int>(num_lines);
+        std::string pkey = prefix_key ? std::string(prefix_key) : "";
+
+        // 1. Load or prefill shared `.qvoice` system prefix ONCE at B=1
+        bool cache_hit = false;
+        ModelCaches base_sys;
+        if (!pkey.empty()) {
+            auto hit = handle->prefix_cache.get_copy(
+                pkey, handle->backbone_is_linear, handle->shared_layers.size() + handle->residual_layers.size());
+            if (hit.has_value()) {
+                base_sys = std::move(*hit);
+                cache_hit = true;
+            }
+        }
+        if (!cache_hit) {
+            int T0 = static_cast<int>(lines[0].num_rows);
+            int sys0 = static_cast<int>(lines[0].system_rows);
+            auto f0 = mx::array(lines[0].frames_flat, {1, T0, W}, mx::int32);
+            base_sys = handle->make_empty_caches();
+            handle->prefill_range(f0, base_sys, 0, sys0);
+            if (!pkey.empty()) {
+                handle->prefix_cache.put(pkey, base_sys.snapshot());
+            }
+        }
+
+        // 2. Prefill each line's short user turn (using Re-Roll line cache when available)
+        std::vector<ModelCaches> per_line_caches(B);
+        std::vector<mx::array> hiddens, last_frames, histories;
+        std::vector<uint64_t> seed_vec;
+        hiddens.reserve(B);
+        last_frames.reserve(B);
+        histories.reserve(B);
+        seed_vec.reserve(B);
+
         for (int b = 0; b < B; ++b) {
-            size_t n_fr = per_take_frames[b].size() / n_cb;
-            std::vector<int32_t> codes_cb(n_cb * n_fr);
-            for (size_t f = 0; f < n_fr; ++f) {
-                for (int cb = 0; cb < n_cb; ++cb) {
-                    codes_cb[cb * n_fr + f] = per_take_frames[b][f * n_cb + cb];
-                }
+            if (!lines[b].frames_flat || lines[b].num_rows < 2) {
+                write_err(err_buf, err_buf_len, "Invalid line prompt inside synthesize_multi_line");
+                return -1;
             }
-            auto pcm = handle->codec.decode_codes(codes_cb.data(), n_fr);
-            takes[b].seed = seeds[b];
-            takes[b].num_frames = n_fr;
-            takes[b].num_samples = pcm.size();
-            if (!pcm.empty()) {
-                takes[b].pcm_f32 = static_cast<float*>(std::malloc(pcm.size() * sizeof(float)));
-                std::memcpy(takes[b].pcm_f32, pcm.data(), pcm.size() * sizeof(float));
+            int T = static_cast<int>(lines[b].num_rows);
+            int sys_rows = static_cast<int>(lines[b].system_rows);
+            auto frames = mx::array(lines[b].frames_flat, {1, T, W}, mx::int32);
+            std::string lkey = pkey + "|" + fnv1a_64_hex(lines[b].frames_flat, lines[b].num_rows * W * sizeof(int32_t));
+
+            auto lhit = handle->line_cache.get_copy(lkey);
+            mx::array hb{0.0f};
+            if (lhit.has_value()) {
+                per_line_caches[b] = std::move(lhit->caches);
+                hb = std::move(lhit->hidden_b1);
+            } else {
+                per_line_caches[b] = base_sys.snapshot();
+                hb = handle->prefill_range(frames, per_line_caches[b], sys_rows, T);
             }
-            if (!codes_cb.empty()) {
-                takes[b].codes_flat = static_cast<int32_t*>(std::malloc(codes_cb.size() * sizeof(int32_t)));
-                std::memcpy(takes[b].codes_flat, codes_cb.data(), codes_cb.size() * sizeof(int32_t));
+            hiddens.push_back(std::move(hb));
+            last_frames.push_back(mx::slice(frames, {0, T - 1, 0}, {1, T, W}));
+
+            int hist_start = std::max(0, T - RAS_WINDOW);
+            auto hist_1d = mx::squeeze(mx::slice(frames, {0, hist_start, 0}, {1, T, 1}), -1);
+            if (hist_1d.shape(1) < RAS_WINDOW) {
+                hist_1d = mx::pad(hist_1d, {{0, 0}, {RAS_WINDOW - hist_1d.shape(1), 0}});
             }
+            histories.push_back(std::move(hist_1d));
+            seed_vec.push_back(lines[b].seed);
         }
 
-        mx::clear_cache();
+        // 3. Merge heterogeneous-length line caches into ONE batched ModelCaches
+        std::vector<const ModelCaches*> ptrs;
+        ptrs.reserve(B);
+        for (int b = 0; b < B; ++b) ptrs.push_back(&per_line_caches[b]);
+        ModelCaches live_caches = ModelCaches::merge_batch(ptrs);
+        per_line_caches.clear();
 
-        auto t1 = std::chrono::steady_clock::now();
-        double elapsed = std::chrono::duration<double>(t1 - t0).count();
-        if (std::getenv("QUATTS_PROFILE") != nullptr) {
-            double pre_ms = std::chrono::duration<double, std::milli>(t_after_prefill - t0).count();
-            double ar_ms = std::chrono::duration<double, std::milli>(t_after_ar - t_after_prefill).count();
-            double dac_ms = std::chrono::duration<double, std::milli>(t1 - t_after_ar).count();
-            size_t steps = all_step_frames.size();
-            std::fprintf(stderr,
-                "[QUATTS_PROFILE] B=%d hit=%d steps=%zu | prefill=%.1fms | ar=%.1fms (%.2fms/step) | dac=%.1fms | total=%.1fms\n",
-                B, cache_hit ? 1 : 0, steps, pre_ms, ar_ms,
-                steps ? (ar_ms / steps) : 0.0, dac_ms, elapsed * 1000.0);
-        }
+        auto hidden = mx::concatenate(hiddens, 0);
+        auto last_frame = mx::concatenate(last_frames, 0);
+        auto history = mx::concatenate(histories, 0);
+        auto t_after_prefill = std::chrono::steady_clock::now();
 
-        out_result->takes = takes;
-        out_result->num_takes = batch_size;
-        out_result->prefix_cache_hit = cache_hit ? 1 : 0;
-        out_result->elapsed_sec = elapsed;
-        out_result->peak_memory_gb = static_cast<double>(mx::get_peak_memory()) / 1e9;
+        run_batched_decode_and_dac(
+            handle, live_caches, hidden, last_frame, history,
+            seed_vec, max_frames, temperature, top_p, top_k,
+            cache_hit, false, t0, t_after_prefill, out_result);
         return 0;
     } catch (const std::exception& e) {
         mx::clear_cache();
@@ -2377,6 +2769,7 @@ void quatts_drama3_clear_prefix_cache(QuattsDrama3Handle* handle) {
     if (!handle) return;
     std::lock_guard<std::mutex> lock(handle->mu);
     handle->prefix_cache.clear();
+    handle->line_cache.clear();
     mx::clear_cache();
 }
 

@@ -5,7 +5,8 @@
 //! `cargo test --release -p quatts-engine --test live_mlx_bench -- --ignored --nocapture`
 
 use quatts_engine::{
-    load_auto_backend, HardwareProbe, SynthesisRequest, VoiceReference, DEFAULT_DRAMA3_REPO,
+    load_auto_backend_with_cache_dir, HardwareProbe, SynthesisRequest, VoiceReference,
+    DEFAULT_DRAMA3_REPO,
 };
 
 fn rms_db(pcm: &[f32]) -> f32 {
@@ -25,8 +26,11 @@ fn bench_live_drama3_mlx_prefix_cache_and_best_of_n() {
     println!("  Notice : {}", hw.attribution);
     println!("  Profile: {:?}", hw.profile);
 
+    let disk_cache_dir = std::env::temp_dir().join("quatts_bench_kv_cache");
+    let _ = std::fs::remove_dir_all(&disk_cache_dir);
+
     let t_load = std::time::Instant::now();
-    let backend = load_auto_backend(Some(DEFAULT_DRAMA3_REPO))
+    let backend = load_auto_backend_with_cache_dir(Some(DEFAULT_DRAMA3_REPO), Some(&disk_cache_dir))
         .expect("cached mlx-community/fish-audio-drama-3-4bit must load");
     let (active0, peak0) = backend.memory_stats_gb();
     println!(
@@ -164,6 +168,117 @@ fn bench_live_drama3_mlx_prefix_cache_and_best_of_n() {
     );
     assert!(b4[0].prefix_cache_hit);
 
+    // 3b. Re-Roll Line-Level Prefix Cache Hit (same line as hot2, new seed -> skips user prefill too!)
+    let reroll_hit = backend
+        .synthesize(&SynthesisRequest {
+            text: "那么现在就出发吧，天快亮了。".to_string(),
+            references: vec![vref.clone()],
+            seed: 103,
+            temperature: 0.90,
+            top_p: 0.90,
+            top_k: None,
+            max_frames: 260,
+        })
+        .expect("reroll line-hit synth");
+    println!(
+        "[Re-Roll Line Hit] hit={} dur={:.2}s elapsed={:.2}s RTF={:.3} rms={:.1}dB",
+        reroll_hit.prefix_cache_hit,
+        reroll_hit.duration_sec,
+        reroll_hit.elapsed_sec,
+        reroll_hit.rtf,
+        rms_db(&reroll_hit.pcm_f32)
+    );
+    assert!(reroll_hit.prefix_cache_hit);
+
+    // 3c. Cross-Line Heterogeneous Batching (4 DIFFERENT dialogue lines of different lengths in 1 GPU pass!)
+    let multi_reqs = vec![
+        SynthesisRequest {
+            text: "早安！".to_string(),
+            references: vec![vref.clone()],
+            seed: 301,
+            temperature: 0.90,
+            top_p: 0.90,
+            top_k: None,
+            max_frames: 220,
+        },
+        SynthesisRequest {
+            text: "昨晚的流星雨真的好漂亮，你也有许愿吗？".to_string(),
+            references: vec![vref.clone()],
+            seed: 302,
+            temperature: 0.90,
+            top_p: 0.90,
+            top_k: None,
+            max_frames: 240,
+        },
+        SynthesisRequest {
+            text: "别急，慢慢来就好。".to_string(),
+            references: vec![vref.clone()],
+            seed: 303,
+            temperature: 0.90,
+            top_p: 0.90,
+            top_k: None,
+            max_frames: 220,
+        },
+        SynthesisRequest {
+            text: "如果明天不下雨的话，我们再去一次山顶的观景台吧。".to_string(),
+            references: vec![vref.clone()],
+            seed: 304,
+            temperature: 0.90,
+            top_p: 0.90,
+            top_k: None,
+            max_frames: 260,
+        },
+    ];
+    let multi = backend
+        .synthesize_multi_line(&multi_reqs)
+        .expect("cross-line multi-line batch must succeed");
+    assert_eq!(multi.len(), 4);
+    let multi_audio: f64 = multi.iter().map(|t| t.duration_sec).sum();
+    let multi_wall = multi[0].elapsed_sec;
+    println!(
+        "[Cross-Line Batch-4] hit={} wall={:.2}s total_audio={:.2}s eff_RTF={:.3} lines={:?}",
+        multi[0].prefix_cache_hit,
+        multi_wall,
+        multi_audio,
+        multi_wall / multi_audio.max(1e-6),
+        multi
+            .iter()
+            .map(|t| format!("{:.2}s/{:.1}dB", t.duration_sec, rms_db(&t.pcm_f32)))
+            .collect::<Vec<_>>()
+    );
+    assert!(multi[0].prefix_cache_hit);
+    for (i, take) in multi.iter().enumerate() {
+        assert!(take.duration_sec > 0.3, "cross-line take {i} too short");
+        assert!(rms_db(&take.pcm_f32) > -45.0, "cross-line take {i} silent");
+    }
+
+    // 3d. Persistent Disk KV Cache Hit (evict RAM cache -> reload from disk safetensors!)
+    backend.clear_prefix_cache();
+    let disk_hit = backend
+        .synthesize(&SynthesisRequest {
+            text: "这就是磁盘前缀缓存的效果。".to_string(),
+            references: vec![vref.clone()],
+            seed: 401,
+            temperature: 0.90,
+            top_p: 0.90,
+            top_k: None,
+            max_frames: 220,
+        })
+        .expect("disk kv cache hit synth");
+    println!(
+        "[Disk KV Cache Reload] hit={} dur={:.2}s elapsed={:.2}s RTF={:.3} rms={:.1}dB",
+        disk_hit.prefix_cache_hit,
+        disk_hit.duration_sec,
+        disk_hit.elapsed_sec,
+        disk_hit.rtf,
+        rms_db(&disk_hit.pcm_f32)
+    );
+    assert!(
+        disk_hit.prefix_cache_hit,
+        "after clearing RAM cache, persistent disk KV cache must hit!"
+    );
+    let _ = std::fs::remove_dir_all(&disk_cache_dir);
+
     // 4. Memory leak check across repeated calls
     let (active_after, peak_after) = backend.memory_stats_gb();
     println!(
@@ -174,8 +289,14 @@ fn bench_live_drama3_mlx_prefix_cache_and_best_of_n() {
         "unexpected memory growth: {active0:.2} -> {active_after:.2} GB"
     );
 
-    // Save one sample to OS temp dir for manual listening audit (NEVER into data/ or training/!)
+    // Save verification samples to OS temp dir (NEVER into data/ or training/!)
     let out_wav = std::env::temp_dir().join("quatts_m2_mlx_native_test.wav");
     quatts_core::audio_io::write_wav_mono_pcm16(&out_wav, hot1.sample_rate, &hot1.pcm_f32).unwrap();
-    println!("Wrote verification sample -> {}", out_wav.display());
+    let multi_wav = std::env::temp_dir().join("quatts_multi_line_sample.wav");
+    quatts_core::audio_io::write_wav_mono_pcm16(&multi_wav, multi[1].sample_rate, &multi[1].pcm_f32).unwrap();
+    println!(
+        "Wrote verification samples -> {} & {}",
+        out_wav.display(),
+        multi_wav.display()
+    );
 }

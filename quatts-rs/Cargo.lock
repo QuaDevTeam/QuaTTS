@@ -1195,6 +1195,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "dirs",
  "hound",
  "quatts-core",
  "quatts-engine",
@@ -1232,6 +1233,7 @@ version = "0.1.0"
 dependencies = [
  "ort",
  "quatts-core",
+ "rayon",
  "realfft",
  "rubato",
  "serde",
