@@ -1,0 +1,12 @@
+[package]
+name = "quatts-sculpt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+quatts-core.workspace = true
+quatts-engine.workspace = true
+serde.workspace = true
+realfft.workspace = true
+rand.workspace = true

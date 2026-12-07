@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/quatts-core",
+    "crates/quatts-engine",
+    "crates/quatts-sculpt",
+    "crates/quatts-qc",
+    "crates/quatts-daemon",
+    "crates/quatts-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+quatts-core = { path = "crates/quatts-core" }
+quatts-engine = { path = "crates/quatts-engine" }
+quatts-sculpt = { path = "crates/quatts-sculpt" }
+quatts-qc = { path = "crates/quatts-qc" }
+quaaudio = { git = "https://github.com/QuaDevTeam/QuaAudio.git", branch = "main" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+regex = "1"
+sha2 = "0.10"
+hex = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tokio = { version = "1", features = ["full"] }
+hound = "3.5"
+realfft = "3.4"
+rubato = "0.16"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+rand = "0.8"
+axum = { version = "0.8", features = ["ws", "json"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+clap = { version = "4", features = ["derive", "env"] }
+base64 = "0.22"
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["load-dynamic"] }
+sysinfo = "0.33"
+dirs = "5"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

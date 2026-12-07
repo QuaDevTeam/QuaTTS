@@ -1,0 +1,15 @@
+[package]
+name = "quatts-qc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+quatts-core.workspace = true
+serde.workspace = true
+realfft.workspace = true
+rubato.workspace = true
+ort.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

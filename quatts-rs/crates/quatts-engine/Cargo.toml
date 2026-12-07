@@ -1,0 +1,26 @@
+[package]
+name = "quatts-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+links = "quatts_mlx"
+
+[features]
+default = []
+mlx-native = []
+cuda = []
+
+[dependencies]
+quatts-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokenizers.workspace = true
+regex.workspace = true
+sha2.workspace = true
+hex.workspace = true
+sysinfo.workspace = true
+dirs.workspace = true
+
+[build-dependencies]
+cc = "1.2"
